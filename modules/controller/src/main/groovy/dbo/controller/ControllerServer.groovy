@@ -1,0 +1,124 @@
+package dbo.controller
+
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
+import dbo.common.Json
+import dbo.common.Version
+
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.logging.Level
+import java.util.logging.Logger
+import java.util.regex.Matcher
+
+/**
+ * HTTP/JSON front end for {@link ControllerState}, on the JDK's built-in server.
+ * Every request needs {@code Authorization: Bearer <token>} unless the server
+ * was started without a token (local development only).
+ */
+class ControllerServer {
+    private static final Logger log = Logger.getLogger(ControllerServer.name)
+    static final int MAX_BODY_BYTES = 16 * 1024 * 1024
+
+    final ControllerState state
+    private final byte[] token
+    private final HttpServer server
+    private final ExecutorService executor = Executors.newFixedThreadPool(8)
+    private final List<Route> routes = []
+
+    private static class Route {
+        String method
+        java.util.regex.Pattern pattern
+        Closure<Object> handler
+    }
+
+    ControllerServer(ControllerState state, InetSocketAddress address, String token) {
+        this.state = state
+        this.token = token ? token.getBytes(StandardCharsets.UTF_8) : null
+        this.server = HttpServer.create(address, 0)
+        server.executor = executor
+        server.createContext('/') { HttpExchange ex -> handle(ex) }
+        defineRoutes()
+    }
+
+    int getPort() { server.address.port }
+
+    ControllerServer start() {
+        server.start()
+        log.info("controller listening on ${server.address}")
+        this
+    }
+
+    void stop() {
+        server.stop(0)
+        executor.shutdownNow()
+    }
+
+    private void defineRoutes() {
+        route('GET', '/api/health') { m, body -> [status: 'ok', version: Version.DBO, protocol: Version.PROTOCOL] }
+
+        route('POST', '/api/agent/register') { m, body -> state.register(body) }
+        route('POST', '/api/agent/heartbeat') { m, body -> state.heartbeat(body) }
+        route('POST', '/api/agent/status') { m, body -> state.reportStatus(body) }
+        route('POST', '/api/agent/result') { m, body -> state.acceptResult(body) }
+
+        route('GET', '/api/agents') { m, body -> [agents: state.listAgents()] }
+        route('POST', '/api/runs') { m, body -> state.submitRun(body) }
+        route('GET', '/api/runs') { m, body -> [runs: state.listRuns()] }
+        route('GET', '/api/runs/([^/]+)') { Matcher m, body -> state.getRun(m.group(1)) }
+        route('POST', '/api/runs/([^/]+)/cancel') { Matcher m, body -> state.cancelRun(m.group(1)) }
+    }
+
+    private void route(String method, String regex, Closure<Object> handler) {
+        routes << new Route(method: method, pattern: ~regex, handler: handler)
+    }
+
+    private void handle(HttpExchange ex) {
+        int status = 200
+        Object payload
+        try {
+            if (!authorized(ex)) throw new ApiException(401, 'missing or invalid bearer token')
+            String path = ex.requestURI.path.replaceFirst('/+$', '')
+            List<Route> forPath = routes.findAll { it.pattern.matcher(path).matches() }
+            if (!forPath) throw new ApiException(404, "no such endpoint: ${path}")
+            Route route = forPath.find { it.method == ex.requestMethod }
+            if (!route) throw new ApiException(405, "method ${ex.requestMethod} not allowed on ${path}")
+            Matcher matched = route.pattern.matcher(path)
+            matched.matches()
+
+            Map body = [:]
+            if (ex.requestMethod == 'POST') {
+                byte[] bytes = ex.requestBody.readNBytes(MAX_BODY_BYTES + 1)
+                if (bytes.length > MAX_BODY_BYTES) throw new ApiException(413, 'request body too large')
+                if (bytes.length) {
+                    def parsed
+                    try { parsed = Json.parse(new String(bytes, StandardCharsets.UTF_8)) }
+                    catch (Exception e) { throw new ApiException(400, 'request body is not valid JSON') }
+                    if (!(parsed instanceof Map)) throw new ApiException(400, 'request body must be a JSON object')
+                    body = parsed as Map
+                }
+            }
+            payload = route.handler.call(matched, body)
+        } catch (ApiException e) {
+            status = e.status
+            payload = [error: e.message]
+        } catch (Exception e) {
+            log.log(Level.WARNING, "error handling ${ex.requestMethod} ${ex.requestURI}", e)
+            status = 500
+            payload = [error: 'internal error']
+        }
+        byte[] out = Json.write(payload, false).getBytes(StandardCharsets.UTF_8)
+        ex.responseHeaders.set('Content-Type', 'application/json')
+        ex.sendResponseHeaders(status, out.length)
+        ex.responseBody.withStream { it.write(out) }
+    }
+
+    private boolean authorized(HttpExchange ex) {
+        if (token == null) return true
+        String header = ex.requestHeaders.getFirst('Authorization')
+        if (!header?.startsWith('Bearer ')) return false
+        MessageDigest.isEqual(header.substring(7).getBytes(StandardCharsets.UTF_8), token)
+    }
+}

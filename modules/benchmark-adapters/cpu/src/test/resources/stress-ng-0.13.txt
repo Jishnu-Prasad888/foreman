@@ -1,0 +1,5 @@
+stress-ng: info:  [1234] dispatching hogs: 4 cpu
+stress-ng: info:  [1234] successful run completed in 60.00s (1 min, 0.00 secs)
+stress-ng: info:  [1234] stressor       bogo ops real time  usr time  sys time   bogo ops/s   bogo ops/s
+stress-ng: info:  [1234]                           (secs)    (secs)    (secs)   (real time) (usr+sys time)
+stress-ng: info:  [1234] cpu               98765     60.00    239.50      0.20      1646.08       412.07

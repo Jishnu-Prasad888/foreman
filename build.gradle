@@ -1,0 +1,29 @@
+allprojects {
+    group = 'dbo'
+    version = '0.1.0'
+    repositories { mavenCentral() }
+}
+
+subprojects { p ->
+    // ':benchmark-adapters' is only a container for adapter modules.
+    if (p.path == ':benchmark-adapters') return
+
+    apply plugin: 'groovy'
+    apply plugin: 'java-library'
+
+    // Raspberry Pi OS ships JDK 17; emit bytecode that runs there.
+    tasks.withType(JavaCompile).configureEach { options.release = 17 }
+    tasks.withType(GroovyCompile).configureEach { options.release = 17 }
+
+    dependencies {
+        implementation "org.apache.groovy:groovy:${groovyVersion}"
+        implementation "org.apache.groovy:groovy-json:${groovyVersion}"
+        testImplementation "org.spockframework:spock-core:${spockVersion}"
+        testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    }
+
+    tasks.withType(Test).configureEach {
+        useJUnitPlatform()
+        testLogging { events 'failed'; exceptionFormat = 'full' }
+    }
+}

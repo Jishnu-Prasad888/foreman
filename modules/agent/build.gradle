@@ -1,0 +1,4 @@
+dependencies {
+    api project(':benchmark-core')
+    testImplementation project(':controller')
+}

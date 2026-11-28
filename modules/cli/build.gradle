@@ -1,0 +1,15 @@
+apply plugin: 'application'
+
+application {
+    mainClass = 'dbo.cli.Main'
+    applicationName = 'dbo'
+}
+
+dependencies {
+    implementation project(':benchmark-core')
+    implementation project(':metrics')
+    implementation project(':benchmark-adapters:cpu')
+    implementation project(':controller')
+    implementation project(':agent')
+    implementation "org.apache.groovy:groovy-cli-picocli:${groovyVersion}"
+}
