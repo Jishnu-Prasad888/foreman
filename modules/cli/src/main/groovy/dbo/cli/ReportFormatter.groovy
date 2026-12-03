@@ -19,22 +19,8 @@ class ReportFormatter {
 
         List<Map> rows = r.comparison as List<Map>
         if (rows) {
-            List<String> ids = agents*.agent_id
-            String first = agents.find { it.runs_completed > 0 }?.agent_id
-            List<String> header = ['METRIC', 'UNIT'] + ids.collect { "${it} mean ± sd (n)".toString() } +
-                ids.findAll { it != first }.collect { "${it}/${first}".toString() }
             sb << '\nComparison\n'
-            sb << indent(table(header, rows.collect { row ->
-                [row.metric, row.unit] +
-                    ids.collect { id ->
-                        Map a = row.agents[id] as Map
-                        a ? "${num(a.mean)} ± ${num(a.stddev)} (${a.n})" : '-'
-                    } +
-                    ids.findAll { it != first }.collect { id ->
-                        Double rel = row.agents[id]?.relative_to_first as Double
-                        rel == null ? '-' : String.format('%.2fx', rel)
-                    }
-            }))
+            sb << indent(comparisonTable(agents, rows))
         }
 
         List<Map> rounds = r.synchronization?.rounds as List<Map>
@@ -57,6 +43,25 @@ class ReportFormatter {
         sb.toString()
     }
 
+    /** Metric rows: mean ± sd (n) per agent, then each agent relative to the first agent with results. */
+    static String comparisonTable(List<Map> agents, List<Map> rows) {
+        List<String> ids = agents*.agent_id
+        String first = agents.find { it.runs_completed > 0 }?.agent_id
+        List<String> header = ['METRIC', 'UNIT'] + ids.collect { "${it} mean ± sd (n)".toString() } +
+            ids.findAll { it != first }.collect { "${it}/${first}".toString() }
+        table(header, rows.collect { row ->
+            [row.metric, row.unit] +
+                ids.collect { id ->
+                    Map a = row.agents[id] as Map
+                    a ? "${num(a.mean)} ± ${num(a.stddev)} (${a.n})" : '-'
+                } +
+                ids.findAll { it != first }.collect { id ->
+                    Double rel = row.agents[id]?.relative_to_first as Double
+                    rel == null ? '-' : String.format('%.2fx', rel)
+                }
+        })
+    }
+
     /** One row per run per measurement: easy to load into a spreadsheet or pandas. */
     static String csv(Map r) {
         def sb = new StringBuilder('experiment_id,round,repetition,agent_id,run_id,state,started_at,start_error_ms,metric,value,unit\n')
@@ -73,7 +78,7 @@ class ReportFormatter {
         sb.toString()
     }
 
-    private static String csvRow(List values) {
+    static String csvRow(List values) {
         values.collect { v ->
             String s = v == null ? '' : v.toString()
             s.contains(',') || s.contains('"') || s.contains('\n') ? '"' + s.replace('"', '""') + '"' : s
@@ -90,7 +95,7 @@ class ReportFormatter {
         all.collect { row -> row.withIndex().collect { v, i -> v.padRight(widths[i]) }.join('  ').trim() }.join('\n') + '\n'
     }
 
-    private static String indent(String s) {
+    static String indent(String s) {
         s.readLines().collect { "  ${it}" }.join('\n') + '\n'
     }
 }

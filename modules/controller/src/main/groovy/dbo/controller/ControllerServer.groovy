@@ -75,15 +75,42 @@ class ControllerServer {
 
         route('GET', '/api/agents') { m, body -> [agents: state.listAgents()] }
         route('POST', '/api/runs') { m, body -> state.submitRun(body) }
-        route('GET', '/api/runs') { m, body -> [runs: state.listRuns()] }
+        route('GET', '/api/runs') { m, q -> [runs: state.listRuns(q.agent, q.benchmark, q.experiment, limit(q))] }
         route('GET', '/api/runs/([^/]+)') { Matcher m, body -> state.getRun(m.group(1)) }
         route('POST', '/api/runs/([^/]+)/cancel') { Matcher m, body -> state.cancelRun(m.group(1)) }
 
         route('POST', '/api/experiments') { m, body -> state.createExperiment(body) }
-        route('GET', '/api/experiments') { m, body -> [experiments: state.listExperiments()] }
+        route('GET', '/api/experiments') { m, q -> [experiments: state.listExperiments(limit(q))] }
         route('GET', '/api/experiments/([^/]+)') { Matcher m, body -> state.getExperiment(m.group(1)) }
         route('POST', '/api/experiments/([^/]+)/cancel') { Matcher m, body -> state.cancelExperiment(m.group(1)) }
         route('GET', '/api/experiments/([^/]+)/report') { Matcher m, body -> state.experimentReport(m.group(1)) }
+
+        // History (§11): one metric over time, recorded metric names, devices compared across all runs.
+        route('GET', '/api/history') { m, q -> state.metricHistory(q.benchmark, q.metric, q.agent, limit(q)) }
+        route('GET', '/api/metrics') { m, q -> [metrics: state.metricNames(q.benchmark, q.agent)] }
+        route('GET', '/api/compare') { m, q ->
+            state.compareAgents(q.benchmark, (q.agents ?: '').split(',')*.trim().findAll() as List<String>, limit(q, 500))
+        }
+    }
+
+    /** ?limit=n, 1..10000. */
+    private static int limit(Map q, int dflt = 200) {
+        String v = q.limit
+        if (v == null) return dflt
+        if (!v.isInteger() || (v as int) < 1 || (v as int) > 10000) throw new ApiException(400, 'limit must be an integer between 1 and 10000')
+        v as int
+    }
+
+    /** Query string -> map; the first value wins for repeated keys. */
+    static Map<String, String> query(String raw) {
+        Map<String, String> out = [:]
+        (raw ?: '').split('&').findAll().each { String pair ->
+            int eq = pair.indexOf('=')
+            String k = URLDecoder.decode(eq < 0 ? pair : pair.substring(0, eq), StandardCharsets.UTF_8)
+            String v = eq < 0 ? '' : URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8)
+            out.putIfAbsent(k, v)
+        }
+        out
     }
 
     private void route(String method, String regex, Closure<Object> handler) {
@@ -103,7 +130,8 @@ class ControllerServer {
             Matcher matched = route.pattern.matcher(path)
             matched.matches()
 
-            Map body = [:]
+            // GET handlers receive the query parameters in place of a body.
+            Map body = ex.requestMethod == 'GET' ? query(ex.requestURI.rawQuery) : [:]
             if (ex.requestMethod == 'POST') {
                 byte[] bytes = ex.requestBody.readNBytes(MAX_BODY_BYTES + 1)
                 if (bytes.length > MAX_BODY_BYTES) throw new ApiException(413, 'request body too large')

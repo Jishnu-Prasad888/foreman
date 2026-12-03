@@ -4,7 +4,7 @@ import dbo.agent.Agent
 import dbo.common.http.JsonHttpClient
 import dbo.controller.ControllerServer
 import dbo.controller.ControllerState
-import dbo.controller.ResultStore
+import dbo.controller.store.JdbcStore
 import groovy.cli.picocli.CliBuilder
 
 import java.nio.file.Paths
@@ -22,7 +22,9 @@ class ServiceCommands {
         cli.with {
             p longOpt: 'port', args: 1, argName: 'port', 'Listen port (default 8420)'
             b longOpt: 'bind', args: 1, argName: 'addr', 'Bind address (default 0.0.0.0)'
-            _ longOpt: 'data-dir', args: 1, argName: 'dir', 'Where results are written (default ./dbo-data)'
+            _ longOpt: 'data-dir', args: 1, argName: 'dir', 'Holds the SQLite database dbo.db (default ./dbo-data)'
+            _ longOpt: 'db', args: 1, argName: 'jdbc-url', 'Database instead of SQLite, e.g. jdbc:postgresql://db-host/dbo'
+            _ longOpt: 'db-user', args: 1, argName: 'user', 'Database user (password from $DBO_DB_PASSWORD)'
             _ longOpt: 'heartbeat-ms', args: 1, argName: 'ms', 'Agent heartbeat interval (default 2000)'
             _ longOpt: 'token-file', args: 1, argName: 'file', 'Shared token file (else $DBO_TOKEN)'
             _ longOpt: 'insecure-no-auth', 'Accept unauthenticated requests (local testing only)'
@@ -41,10 +43,19 @@ class ServiceCommands {
         long hb = (o.'heartbeat-ms' ?: '2000') as long
         if (hb < 100) { main.err.println 'error: --heartbeat-ms must be >= 100'; return Main.EXIT_USAGE }
 
-        def state = new ControllerState(Clock.systemUTC(), hb, new ResultStore(Paths.get(o.'data-dir' ?: 'dbo-data')))
+        String dbUrl = o.db ?: "jdbc:sqlite:${Paths.get(o.'data-dir' ?: 'dbo-data').toAbsolutePath().resolve('dbo.db')}"
+        if (!(dbUrl ==~ /jdbc:(sqlite|postgresql):.+/)) { main.err.println 'error: --db must be a jdbc:sqlite: or jdbc:postgresql: URL'; return Main.EXIT_USAGE }
+        JdbcStore store
+        try {
+            store = new JdbcStore(dbUrl, o.'db-user' ?: null, main.env.DBO_DB_PASSWORD)
+        } catch (java.sql.SQLException e) {
+            main.err.println "error: cannot open database ${dbUrl}: ${e.message}"
+            return Main.EXIT_RUN_FAILED
+        }
+        def state = new ControllerState(Clock.systemUTC(), hb, store)
         def server = new ControllerServer(state, new InetSocketAddress(o.bind ?: '0.0.0.0', port), token).start()
-        main.err.println "controller listening on ${o.bind ?: '0.0.0.0'}:${server.port}${token ? '' : ' (NO AUTH)'}; results in ${state.resultStore.dir}"
-        blockUntilShutdown { server.stop() }
+        main.err.println "controller listening on ${o.bind ?: '0.0.0.0'}:${server.port}${token ? '' : ' (NO AUTH)'}; database ${dbUrl}"
+        blockUntilShutdown { server.stop(); store.close() }
         Main.EXIT_OK
     }
 

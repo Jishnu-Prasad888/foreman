@@ -10,7 +10,7 @@ import dbo.common.RunStatus
 import dbo.common.http.JsonHttpClient
 import dbo.controller.ControllerServer
 import dbo.controller.ControllerState
-import dbo.controller.ResultStore
+import dbo.controller.store.JdbcStore
 import spock.lang.Specification
 import spock.lang.TempDir
 import spock.util.concurrent.PollingConditions
@@ -49,12 +49,14 @@ class AgentControllerSpec extends Specification {
     Path dataDir
 
     ControllerServer server
+    JdbcStore store
     Agent agent
     JsonHttpClient user
     def conditions = new PollingConditions(timeout: 10, delay: 0.05)
 
     def setup() {
-        def state = new ControllerState(Clock.systemUTC(), 100, new ResultStore(dataDir))
+        store = JdbcStore.sqlite(dataDir.resolve('dbo.db'))
+        def state = new ControllerState(Clock.systemUTC(), 100, store)
         server = new ControllerServer(state, new InetSocketAddress('127.0.0.1', 0), TOKEN).start()
         String url = "http://127.0.0.1:${server.port}"
         user = new JsonHttpClient(url, TOKEN)
@@ -66,6 +68,7 @@ class AgentControllerSpec extends Specification {
     def cleanup() {
         agent?.stop()
         server?.stop()
+        store?.close()
     }
 
     Map awaitState(String runId, List<String> states) {
@@ -88,7 +91,7 @@ class AgentControllerSpec extends Specification {
         run.result.agent_id == 'node-1'
         run.result.measurements.slept_seconds.value == 0
         run.result.environment.hostname
-        Files.exists(dataDir.resolve("results/${submitted.run_id}.json"))
+        store.findRun(submitted.run_id).result.measurements.slept_seconds.value == 0
 
         and: 'the agent advertised itself'
         def agents = user.get('/api/agents').body.agents

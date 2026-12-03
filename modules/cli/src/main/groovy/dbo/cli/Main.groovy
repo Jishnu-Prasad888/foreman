@@ -25,6 +25,7 @@ import java.nio.file.Paths
  * dbo agent --controller <url>         start an agent
  * dbo remote agents|runs|run|show|cancel
  * dbo remote experiments | experiment run|show|report|cancel
+ * dbo remote history|compare|metrics  results across runs, from the database
  */
 class Main {
     static final int EXIT_OK = 0
@@ -89,13 +90,16 @@ class Main {
                    dbo controller [options]                  start the controller
                    dbo agent --controller <url> [options]    start an agent
                    dbo remote agents                         list registered agents
-                   dbo remote runs                           list runs
+                   dbo remote runs [--agent a] [--benchmark b] [--experiment e] [--limit n]
                    dbo remote run <type> --agent <id> [--wait] [options]
                    dbo remote show <run-id> [--output file]
                    dbo remote cancel <run-id>
                    dbo remote experiments                    list experiments
                    dbo remote experiment run (--file exp.groovy | <type> --agents a,b) [--mode m] [--repetitions n] [--wait]
                    dbo remote experiment show|report|cancel <experiment-id> [--format text|json|csv] [--output file]
+                   dbo remote history <type> --metric <name> [--agent id]   one metric over time
+                   dbo remote compare <type> --agents a,b                   devices across all their runs
+                   dbo remote metrics <type>                                metric names recorded
             Authentication: set DBO_TOKEN (or --token-file) to the same secret on controller, agents and CLI.'''.stripIndent()
     }
 
