@@ -1,10 +1,11 @@
 # Foreman — Distributed Benchmark Orchestrator (DBO)
 
 Runs, coordinates and records performance benchmarks across Raspberry Pis and
-Linux machines from one Groovy controller. Phases 1–5 are implemented: the
+Linux machines from one Groovy controller. All six roadmap phases are implemented: the
 local engine, remote agents, multi-agent experiments with synchronized starts
 and comparison reports, CPU, memory, storage, network and latency benchmarks,
-and a database (SQLite or PostgreSQL) with history and cross-run device comparisons.
+a database (SQLite or PostgreSQL) with history and cross-run device comparisons,
+and a web dashboard served by the controller.
 
 ## Status
 
@@ -15,7 +16,7 @@ and a database (SQLite or PostgreSQL) with history and cross-run device comparis
 | 3 | Multi-agent experiments: modes, prepare-and-start sync, repetitions, reports, DSL | **done** |
 | 4 | Memory (sysbench), storage (fio), network (iperf3), latency (ping) adapters | **done** |
 | 5 | Persistence (SQLite / PostgreSQL), restart recovery, history, device comparisons, CSV/JSON export | **done** |
-| 6 | Dashboard | next |
+| 6 | Dashboard (React + Chart.js): agents, live resources, experiment creation and status, comparisons, history, export | **done** |
 
 ## Requirements
 
@@ -178,6 +179,36 @@ throttling), and tool warnings. CSV gives one row per run per measurement.
 Experiment states: `QUEUED → RUNNING → COMPLETED | PARTIAL | FAILED | CANCELLED`
 (PARTIAL: finished, but some runs did not complete).
 
+## Dashboard
+
+The controller serves a web dashboard at its own address (`http://controller-host:8420/`).
+Sign in with the controller's token; it is kept only for that browser tab.
+
+- **Agents:** status, hardware, benchmarks, current activity, temperature. Each agent page has
+  live graphs of CPU utilization, temperature, frequency, load and memory from its heartbeats
+  (the last hour, held in the controller's memory), plus its recent runs.
+- **Experiments:** list with progress, and a form to start one (benchmark, parameters with the
+  adapters' defaults as hints, targets, mode, repetitions, cooldown). An experiment's page shows
+  its round × agent execution grid as it runs, then the comparison (mean ± sd bars and the
+  full metric table), start synchronization and warnings, exportable as CSV or JSON.
+- **Runs:** filterable list; a run's page has its measurements, the metrics sampled during
+  the run, environment, adapter details, command and raw output.
+- **History & comparison:** one metric over time per agent (chart or table), per-tool-version
+  statistics, and devices compared over all their runs, grouped by parameters; CSV export.
+
+Each agent keeps the same color on every page. Light and dark follow the system setting or the
+toggle. The files are served without the token; every API call carries it.
+
+Building it needs Node 18+; `./gradlew` alone builds everything else, and the controller says
+"dashboard not built" if it wasn't:
+
+```sh
+cd dashboard && npm ci && npm run build && cd ..   # writes dashboard/dist
+./gradlew installDist                              # packages dashboard/dist into the controller
+cd dashboard && npm test                           # unit tests (vitest)
+DBO_CONTROLLER=http://127.0.0.1:8420 npm run dev   # live-reload UI against a running controller
+```
+
 ## Database, history and comparisons
 
 The controller writes every change to a database before answering, so it can be
@@ -234,6 +265,7 @@ carries runs to start and runs to cancel.
 | `POST /api/agent/status` | agent | run has started |
 | `POST /api/agent/result` | agent | full result; idempotent by run id |
 | `GET /api/agents` | user | agents with ONLINE / STALE / OFFLINE status |
+| `GET /api/agents/{id}/telemetry?since=` | user | recent heartbeat readings (CPU, temperature, frequency, load, memory) |
 | `POST /api/runs` | user | `{agent_id, benchmark, parameters, sample_interval_ms?, experiment_id?}` |
 | `GET /api/runs`, `GET /api/runs/{id}` | user | run state, and the result once finished |
 | `POST /api/runs/{id}/cancel` | user | cancel queued (immediate) or running (relayed to agent) |
@@ -306,6 +338,7 @@ modules/
                           SQLite/PostgreSQL store (store/)
   agent/                  heartbeat loop, clock-offset estimation, run worker, result retry
   cli/                    `dbo` command
+dashboard/                React + Chart.js web UI (npm), served by the controller
 experiments/              example experiment definitions
 ```
 

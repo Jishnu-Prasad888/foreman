@@ -93,6 +93,7 @@ class ControllerState {
         Instant now = clock.instant()
         agent.lastSeen = now
         agent.lastHeartbeat = payload.findAll { k, v -> !(k in ['agent_id', 'session_id', 'known_runs', 'ready_runs']) } as Map
+        agent.recordTelemetry(now, agent.lastHeartbeat)
 
         List<RunRecord> mine = runs.values().findAll { it.agentId == agent.agentId }
         // State the agent reports in its heartbeat backs up the separate status calls, which may be lost.
@@ -202,6 +203,23 @@ class ControllerState {
 
     synchronized Map<String, Object> getRun(String runId) {
         findRun(runId).toMap(true)
+    }
+
+    /**
+     * The agent's recent heartbeat readings (about an hour at the default
+     * interval), oldest first; only points after {@code since} if given.
+     */
+    synchronized Map<String, Object> agentTelemetry(String agentId, String since) {
+        AgentRecord a = agents[agentId]
+        if (!a) throw new ApiException(404, "unknown agent '${agentId}'")
+        Instant after
+        try {
+            after = since ? Instant.parse(since) : null
+        } catch (Exception ignored) {
+            throw new ApiException(400, 'since must be an ISO-8601 instant')
+        }
+        [agent_id: agentId, heartbeat_interval_ms: heartbeatIntervalMs,
+         points: (after ? a.telemetry.findAll { Instant.parse(it.t as String).isAfter(after) } : a.telemetry) as List]
     }
 
     synchronized AgentStatus agentStatus(String agentId) {
