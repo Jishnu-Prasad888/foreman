@@ -210,6 +210,7 @@ class Agent {
             memory_usage      : memUsed,
             load_1m           : probe.loadAverage().load_1m,
             cpu_temperature_c : probe.cpuTemperatureC(),
+            cpu_frequency_mhz : probe.averageFrequencyMhz(),
             clock_offset_ms   : clock?.offsetMs,
             clock_rtt_ms      : clock?.rttMs,
             services          : iperfServer ? [iperf3: iperfServer.describe()] : [:],

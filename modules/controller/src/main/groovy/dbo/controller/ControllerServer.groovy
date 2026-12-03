@@ -74,6 +74,7 @@ class ControllerServer {
         route('POST', '/api/agent/result') { m, body -> state.acceptResult(body) }
 
         route('GET', '/api/agents') { m, body -> [agents: state.listAgents()] }
+        route('GET', '/api/agents/([^/]+)/telemetry') { Matcher m, q -> state.agentTelemetry(m.group(1), q.since) }
         route('POST', '/api/runs') { m, body -> state.submitRun(body) }
         route('GET', '/api/runs') { m, q -> [runs: state.listRuns(q.agent, q.benchmark, q.experiment, limit(q))] }
         route('GET', '/api/runs/([^/]+)') { Matcher m, body -> state.getRun(m.group(1)) }
@@ -118,6 +119,11 @@ class ControllerServer {
     }
 
     private void handle(HttpExchange ex) {
+        String rawPath = ex.requestURI.path
+        if (!rawPath.startsWith('/api/') && rawPath != '/api') {
+            serveStatic(ex, rawPath)
+            return
+        }
         int status = 200
         Object payload
         try {
@@ -156,6 +162,70 @@ class ControllerServer {
         ex.responseHeaders.set('Content-Type', 'application/json')
         ex.sendResponseHeaders(status, out.length)
         ex.responseBody.withStream { it.write(out) }
+    }
+
+    // ---- dashboard -------------------------------------------------------------
+
+    /** Built dashboard files, packaged on the classpath by the build when present. */
+    static final String DASHBOARD_RESOURCES = 'dbo-dashboard'
+    static final Map<String, String> CONTENT_TYPES = [
+        html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8',
+        svg: 'image/svg+xml', png: 'image/png', ico: 'image/x-icon', json: 'application/json', woff2: 'font/woff2', txt: 'text/plain']
+
+    /**
+     * Serves the dashboard without authentication: the files hold no data,
+     * and every API call they make carries the token the user enters. Unknown
+     * paths without an extension get index.html (client-side routes).
+     */
+    private void serveStatic(HttpExchange ex, String path) {
+        try {
+            if (!(ex.requestMethod in ['GET', 'HEAD'])) { sendText(ex, 405, 'method not allowed'); return }
+            String rel = path.replaceFirst('^/+', '')
+            if (rel.split('/').any { it == '..' || it.startsWith('.') && it.length() > 0 } || rel.contains('\\')) {
+                sendText(ex, 404, 'not found'); return
+            }
+            byte[] body = resource(rel ?: 'index.html')
+            String file = rel ?: 'index.html'
+            if (body == null && !(rel ==~ /.*\.[A-Za-z0-9]+$/)) {
+                body = resource('index.html')
+                file = 'index.html'
+            }
+            if (body == null) {
+                sendText(ex, 404, resource('index.html') == null ?
+                    'dashboard not built: run `npm ci && npm run build` in dashboard/, then rebuild' : 'not found')
+                return
+            }
+            String ext = file.contains('.') ? file.substring(file.lastIndexOf('.') + 1) : ''
+            ex.responseHeaders.set('Content-Type', CONTENT_TYPES[ext] ?: 'application/octet-stream')
+            // Hashed asset names never change content; index.html must be revalidated.
+            ex.responseHeaders.set('Cache-Control', file.startsWith('assets/') ? 'public, max-age=31536000, immutable' : 'no-cache')
+            ex.responseHeaders.set('X-Content-Type-Options', 'nosniff')
+            ex.responseHeaders.set('Referrer-Policy', 'no-referrer')
+            ex.responseHeaders.set('Content-Security-Policy',
+                "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'")
+            if (ex.requestMethod == 'HEAD') {
+                ex.sendResponseHeaders(200, -1)
+                ex.close()
+            } else {
+                ex.sendResponseHeaders(200, body.length)
+                ex.responseBody.withStream { it.write(body) }
+            }
+        } catch (Exception e) {
+            log.log(Level.WARNING, "error serving ${path}", e)
+            try { sendText(ex, 500, 'internal error') } catch (Exception ignored) { }
+        }
+    }
+
+    private static byte[] resource(String rel) {
+        InputStream s = ControllerServer.classLoader.getResourceAsStream("${DASHBOARD_RESOURCES}/${rel}")
+        s?.withStream { it.readAllBytes() }
+    }
+
+    private static void sendText(HttpExchange ex, int status, String text) {
+        byte[] b = text.getBytes(StandardCharsets.UTF_8)
+        ex.responseHeaders.set('Content-Type', 'text/plain; charset=utf-8')
+        ex.sendResponseHeaders(status, b.length)
+        ex.responseBody.withStream { it.write(b) }
     }
 
     private boolean authorized(HttpExchange ex) {
