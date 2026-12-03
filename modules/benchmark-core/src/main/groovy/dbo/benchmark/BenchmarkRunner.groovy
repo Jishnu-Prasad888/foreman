@@ -12,9 +12,10 @@ import java.time.Instant
 /**
  * Runs one benchmark and produces a normalized {@link BenchmarkResult}.
  *
- * Validation errors are thrown (nothing ran). Anything that goes wrong after
- * the workload starts is captured in the result instead, so a failed run is
- * still recorded with its environment and partial output.
+ * {@link #prepare} validates and snapshots the environment; {@link #execute}
+ * runs the timed workload. Validation errors are thrown (nothing ran). Anything
+ * that goes wrong after the workload starts is captured in the result instead,
+ * so a failed run is still recorded with its environment and partial output.
  */
 class BenchmarkRunner {
     final SystemInfoCollector systemInfo
@@ -30,37 +31,55 @@ class BenchmarkRunner {
         this.samplerFactory = samplerFactory
     }
 
+    /** Prepare and execute immediately. */
     BenchmarkResult run(Benchmark benchmark, Map<String, Object> configuration, BenchmarkContext context) {
         if (context.cancelled) return notRun(benchmark, configuration, context, RunStatus.CANCELLED, 'cancelled before start')
-        Map<String, Object> config = benchmark.validate(configuration ?: [:], context)
+        execute(prepare(benchmark, configuration, context))
+    }
 
+    /** @throws BenchmarkValidationException if the configuration is invalid or the tool is missing */
+    PreparedRun prepare(Benchmark benchmark, Map<String, Object> configuration, BenchmarkContext context) {
+        Map<String, Object> config = benchmark.validate(configuration ?: [:], context)
         Map<String, Object> environment = systemInfo.collect()
+        if (sampleIntervalMs) environment.sample_interval_ms = sampleIntervalMs
         context.runId = context.runId ?: Ids.newRunId()
         context.agentId = context.agentId ?: environment.hostname
+        String version = null
+        try { version = benchmark.detectToolVersion(context) } catch (Exception ignored) { }
+        MetricsSampler sampler = sampleIntervalMs ? samplerFactory.call(sampleIntervalMs) : null
+        sampler?.warmUp()
+        new PreparedRun(benchmark: benchmark, context: context, config: config,
+                        environment: environment, toolVersion: version, sampler: sampler)
+    }
 
+    BenchmarkResult execute(PreparedRun p) {
+        BenchmarkContext context = p.context
+        if (context.cancelled) {
+            def r = notRun(p.benchmark, p.config, context, RunStatus.CANCELLED, 'cancelled before start')
+            r.environment = p.environment
+            return r
+        }
         def result = new BenchmarkResult(
             experimentId: context.experimentId, runId: context.runId, agentId: context.agentId,
-            benchmarkType: benchmark.name, tool: benchmark.tool, parameters: config,
-            environment: environment)
-        if (sampleIntervalMs) environment.sample_interval_ms = sampleIntervalMs
+            benchmarkType: p.benchmark.name, tool: p.benchmark.tool, toolVersion: p.toolVersion,
+            parameters: p.config, environment: p.environment)
 
-        MetricsSampler sampler = sampleIntervalMs ? samplerFactory.call(sampleIntervalMs) : null
+        MetricsSampler sampler = p.sampler
         AdapterOutput out = null
+        sampler?.start()
         result.startedAt = Instant.now()
         long t0 = System.nanoTime()
         try {
-            sampler?.start()
-            out = benchmark.execute(context, config)
+            out = p.benchmark.execute(context, p.config)
         } catch (Exception e) {
             out = new AdapterOutput(status: RunStatus.FAILED, errorMessage: "${e.class.simpleName}: ${e.message}")
         } finally {
-            result.samples = sampler ? sampler.stop() : []
             result.durationSeconds = (System.nanoTime() - t0) / 1e9d
             result.finishedAt = Instant.now()
+            result.samples = sampler ? sampler.stop() : []
         }
 
         result.with {
-            toolVersion = out.toolVersion
             command = out.command
             exitCode = out.exitCode
             status = out.status

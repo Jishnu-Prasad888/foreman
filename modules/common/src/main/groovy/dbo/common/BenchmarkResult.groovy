@@ -34,6 +34,12 @@ class BenchmarkResult {
     /** Time series collected while the workload ran (one map per sample). */
     List<Map<String, Object>> samples = []
     Map<String, Object> environment = [:]
+    /**
+     * Coordinated-start bookkeeping for synchronized runs: scheduled start,
+     * actual start and their difference, all on the controller's clock, plus
+     * the clock-offset estimate used and its uncertainty. Empty otherwise.
+     */
+    Map<String, Object> synchronization = [:]
 
     RunStatus status
     String errorMessage
@@ -67,6 +73,7 @@ class BenchmarkResult {
             measurements  : measurements.collectEntries { [(it.name): it.toMap()] },
             samples       : samples,
             environment   : environment,
+            synchronization: synchronization,
             status        : status?.name(),
             error_message : errorMessage,
             warnings      : warnings,
@@ -93,6 +100,7 @@ class BenchmarkResult {
             measurements: ((m.measurements ?: [:]) as Map).collect { k, v -> Measurement.fromMap(k as String, v as Map) },
             samples: (m.samples ?: []) as List,
             environment: (m.environment ?: [:]) as Map,
+            synchronization: (m.synchronization ?: [:]) as Map,
             status: m.status ? RunStatus.valueOf(m.status as String) : null,
             errorMessage: m.error_message,
             warnings: (m.warnings ?: []) as List,

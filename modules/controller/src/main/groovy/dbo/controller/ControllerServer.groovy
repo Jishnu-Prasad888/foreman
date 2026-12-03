@@ -9,6 +9,8 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 import java.util.logging.Level
 import java.util.logging.Logger
 import java.util.regex.Matcher
@@ -26,6 +28,9 @@ class ControllerServer {
     private final byte[] token
     private final HttpServer server
     private final ExecutorService executor = Executors.newFixedThreadPool(8)
+    private final ScheduledExecutorService ticker = Executors.newSingleThreadScheduledExecutor { r ->
+        def t = new Thread(r, 'dbo-controller-tick'); t.daemon = true; t
+    }
     private final List<Route> routes = []
 
     private static class Route {
@@ -47,11 +52,15 @@ class ControllerServer {
 
     ControllerServer start() {
         server.start()
+        ticker.scheduleWithFixedDelay({
+            try { state.tick() } catch (Exception e) { log.log(Level.WARNING, 'scheduler tick failed', e) }
+        } as Runnable, 100, 100, TimeUnit.MILLISECONDS)
         log.info("controller listening on ${server.address}")
         this
     }
 
     void stop() {
+        ticker.shutdownNow()
         server.stop(0)
         executor.shutdownNow()
     }
@@ -69,6 +78,12 @@ class ControllerServer {
         route('GET', '/api/runs') { m, body -> [runs: state.listRuns()] }
         route('GET', '/api/runs/([^/]+)') { Matcher m, body -> state.getRun(m.group(1)) }
         route('POST', '/api/runs/([^/]+)/cancel') { Matcher m, body -> state.cancelRun(m.group(1)) }
+
+        route('POST', '/api/experiments') { m, body -> state.createExperiment(body) }
+        route('GET', '/api/experiments') { m, body -> [experiments: state.listExperiments()] }
+        route('GET', '/api/experiments/([^/]+)') { Matcher m, body -> state.getExperiment(m.group(1)) }
+        route('POST', '/api/experiments/([^/]+)/cancel') { Matcher m, body -> state.cancelExperiment(m.group(1)) }
+        route('GET', '/api/experiments/([^/]+)/report') { Matcher m, body -> state.experimentReport(m.group(1)) }
     }
 
     private void route(String method, String regex, Closure<Object> handler) {

@@ -23,6 +23,8 @@ class RemoteCommandsSpec extends Specification {
         String name = 'noop'
         String tool = 'true'
         Map<String, Object> validate(Map<String, Object> c, BenchmarkContext ctx) { c }
+        String detectToolVersion(BenchmarkContext ctx) { 'test-1.0' }
+
         AdapterOutput execute(BenchmarkContext ctx, Map<String, Object> c) {
             new AdapterOutput(exitCode: 0, measurements: [new Measurement('duration_param', (c.duration ?: 0) as double, 's', 'test')])
         }
@@ -33,6 +35,7 @@ class RemoteCommandsSpec extends Specification {
 
     ControllerServer server
     Agent agent
+    Agent agent2
     String url
     def outBuf = new ByteArrayOutputStream()
     def errBuf = new ByteArrayOutputStream()
@@ -46,11 +49,13 @@ class RemoteCommandsSpec extends Specification {
         server = new ControllerServer(new ControllerState(Clock.systemUTC(), 100), new InetSocketAddress('127.0.0.1', 0), 'secret').start()
         url = "http://127.0.0.1:${server.port}"
         agent = new Agent('node-1', new JsonHttpClient(url, 'secret'), new BenchmarkRegistry().register(new NoopBenchmark())).start()
-        new PollingConditions(timeout: 5).eventually { assert agent.registered }
+        agent2 = new Agent('node-2', new JsonHttpClient(url, 'secret'), new BenchmarkRegistry().register(new NoopBenchmark())).start()
+        new PollingConditions(timeout: 5).eventually { assert agent.registered && agent2.registered }
     }
 
     def cleanup() {
         agent?.stop()
+        agent2?.stop()
         server?.stop()
     }
 
@@ -111,5 +116,80 @@ class RemoteCommandsSpec extends Specification {
     def "a missing token file is a usage error"() {
         expect:
         cli([:]).run(['remote', 'agents', '--token-file', '/nonexistent']) == Main.EXIT_USAGE
+    }
+
+    def "runs a synchronized experiment from flags and prints a comparison report"() {
+        when:
+        int code = cli([DBO_TOKEN: 'secret', DBO_CONTROLLER: url]).run(
+            ['remote', 'experiment', 'run', 'noop', '--agents', 'node-1,node-2', '--mode', 'synchronized',
+             '--repetitions', '2', '--duration', '3', '--no-metrics', '--wait'])
+        String out = outBuf.toString()
+
+        then:
+        code == 0
+        out.readLines()[0] ==~ /exp-\S+/
+        out.contains('Comparison')
+        out.contains('duration_param')
+        out.contains('node-2/node-1')
+        out.contains('1.00x')
+        out.contains('Start synchronization')
+        errBuf.toString().contains('COMPLETED')
+    }
+
+    def "runs an experiment from a DSL file and exports CSV"() {
+        given:
+        def file = tmp.resolve('exp.groovy')
+        java.nio.file.Files.writeString(file, '''
+            experiment("dsl-test") {
+                benchmark { type = "noop"; duration = 4 }
+                targets { agent("node-1"); agent("node-2") }
+                execution { mode = "parallel"; repetitions = 2 }
+                metrics { sampleInterval = 100 }
+            }
+        ''')
+        def csv = tmp.resolve('r.csv')
+
+        when:
+        int code = cli([DBO_TOKEN: 'secret', DBO_CONTROLLER: url]).run(
+            ['remote', 'experiment', 'run', '--file', file.toString(), '--no-metrics', '--wait', '--format', 'csv',
+             '--output', csv.toString()])
+        def lines = java.nio.file.Files.readAllLines(csv)
+
+        then:
+        code == 0
+        lines[0].startsWith('experiment_id,round,repetition,agent_id')
+        lines.size() == 1 + 4
+        lines.drop(1).every { it.contains(',duration_param,4.0,s') }
+
+        when: 'the experiment is listed with its name'
+        cli([DBO_TOKEN: 'secret', DBO_CONTROLLER: url]).run(['remote', 'experiments'])
+
+        then:
+        outBuf.toString().contains('dsl-test')
+        outBuf.toString().contains('COMPLETED')
+    }
+
+    def "a DSL mistake is a usage error that names the problem"() {
+        given:
+        def file = tmp.resolve('bad.groovy')
+        java.nio.file.Files.writeString(file, 'experiment("x") { benchmark { type = "noop"; duraton = 4 }; targets { agent("node-1") } }')
+
+        expect:
+        cli([DBO_TOKEN: 'secret', DBO_CONTROLLER: url]).run(['remote', 'experiment', 'run', '--file', file.toString()]) == Main.EXIT_USAGE
+        errBuf.toString().contains("unknown setting 'duraton'")
+    }
+
+    def "the example experiment files parse"() {
+        given:
+        def dir = java.nio.file.Paths.get(System.getProperty('user.dir')).resolve('../../experiments').normalize()
+
+        def files = java.nio.file.Files.list(dir).filter { it.toString().endsWith('.groovy') }.toList()
+
+        expect:
+        files.size() >= 2
+        files.every { f ->
+            def p = dbo.dsl.ExperimentDsl.parse(java.nio.file.Files.readString(f), f.fileName.toString())
+            p.benchmark == 'cpu' && p.targets.size() == 2
+        }
     }
 }

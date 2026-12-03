@@ -1,8 +1,9 @@
 # Foreman — Distributed Benchmark Orchestrator (DBO)
 
 Runs, coordinates and records performance benchmarks across Raspberry Pis and
-Linux machines from one Groovy controller. Phases 1 (local engine) and 2
-(remote agents) are implemented.
+Linux machines from one Groovy controller. Phases 1–3 are implemented: the
+local engine, remote agents, and multi-agent experiments with synchronized starts
+and comparison reports.
 
 ## Status
 
@@ -10,8 +11,8 @@ Linux machines from one Groovy controller. Phases 1 (local engine) and 2
 |---|---|---|
 | 1 | Local engine: `Benchmark` interface, stress-ng CPU adapter, JSON results, procfs metrics, CLI | **done** |
 | 2 | Agent: registration, heartbeat, remote execution, cancellation | **done** |
-| 3 | Multi-agent: experiments across agents, prepare-and-start sync, repetitions | next |
-| 4 | Memory / storage (fio) / network (iperf3) adapters | |
+| 3 | Multi-agent experiments: modes, prepare-and-start sync, repetitions, reports, DSL | **done** |
+| 4 | Memory / storage (fio) / network (iperf3) adapters | next |
 | 5 | Persistence and reporting | |
 | 6 | Dashboard | |
 
@@ -63,6 +64,72 @@ dbo remote show <run-id> --output result.json
 dbo remote cancel <run-id>
 ```
 
+## Experiments
+
+An experiment runs one benchmark on several agents, repeated, and compares them.
+Define one in Groovy (see `experiments/`):
+
+```groovy
+experiment("rpi-cpu-comparison") {
+    benchmark {
+        type = "cpu"
+        duration = 60
+        workers = "all"
+        parameters { cpuMethod = "matrixprod" }
+    }
+    targets { agent("rpi4-node-01"); agent("rpi5-node-01") }
+    execution { mode = "synchronized"; repetitions = 3; cooldown = 30 }
+    metrics { sampleInterval = 500 }
+}
+```
+
+```sh
+dbo remote experiment run --file experiments/cpu-comparison.groovy --wait
+dbo remote experiment run cpu --agents rpi4-node-01,rpi5-node-01 --mode parallel -r 5 --duration 30 --wait
+dbo remote experiments
+dbo remote experiment show <id>
+dbo remote experiment report <id> [--format text|json|csv] [--output file]
+dbo remote experiment cancel <id>
+```
+
+Command-line flags override values from the file. A `.json` file with the API
+payload works too. The DSL is evaluated by the CLI on your machine, and the
+controller only ever receives JSON. `warmup` and agent `group(...)` from the
+proposal are rejected with a clear message for now.
+
+**Modes**
+
+| Mode | Rounds | Use for |
+|---|---|---|
+| `sequential` | one run at a time, visiting each agent in turn | isolated device comparison |
+| `parallel` | one round per repetition, all agents at once | aggregate load, contention |
+| `synchronized` | like parallel, with a coordinated start | timing-sensitive multi-machine runs |
+
+Each round starts once the previous round has fully finished and `cooldown`
+seconds have passed.
+
+**Synchronized start (prepare-and-start).** Each agent prepares its run:
+validation, tool-version probe, environment snapshot, sampler warm-up. It then
+reports READY. Once every agent is READY, the controller picks a start time
+`2 × heartbeat + 1 s` ahead. Agents that aren't ready within
+`prepare_timeout_seconds` (default 60) are dropped from that round. Agents
+translate the start time to their own clock using an NTP-style offset estimate
+from heartbeat round trips (minimum-RTT sample of the last 16), so NTP is not
+required. Each result records `scheduled_start_at`, `actual_start_at`,
+`start_error_ms` and `clock_uncertainty_ms` (±RTT/2). With two agents on one
+machine and a 1 s heartbeat, rounds started within 0.01–4 ms of each other, and
+within 1 ms of the target after the first round.
+
+**Report.** For each agent: hardware, kernel, governor, tool version, and every
+measurement's n / mean / median / sd / CV / percentiles. A comparison table shows
+each agent relative to the first. The synchronization section gives the start
+spread per round. Warnings flag differing tool versions, governors or kernels,
+noisy repetitions (CV > 5% on throughput), frequency drops (possible
+throttling), and tool warnings. CSV gives one row per run per measurement.
+
+Experiment states: `QUEUED → RUNNING → COMPLETED | PARTIAL | FAILED | CANCELLED`
+(PARTIAL: finished, but some runs did not complete).
+
 Results are also written to `<data-dir>/results/<run_id>.json`. Run state is
 held in memory until the database arrives in Phase 5, so restarting the
 controller forgets queued and running runs.
@@ -83,15 +150,26 @@ carries runs to start and runs to cancel.
 | `POST /api/runs` | user | `{agent_id, benchmark, parameters, sample_interval_ms?, experiment_id?}` |
 | `GET /api/runs`, `GET /api/runs/{id}` | user | run state, and the result once finished |
 | `POST /api/runs/{id}/cancel` | user | cancel queued (immediate) or running (relayed to agent) |
+| `POST /api/experiments` | user | `{name, benchmark, parameters, targets, mode, repetitions, cooldown_seconds, sample_interval_ms, prepare_timeout_seconds}` |
+| `GET /api/experiments`, `GET /api/experiments/{id}` | user | experiment state and its runs |
+| `GET /api/experiments/{id}/report` | user | comparison report (JSON) |
+| `POST /api/experiments/{id}/cancel` | user | cancel all of its unfinished runs |
 
-Run lifecycle: `QUEUED → ASSIGNED → RUNNING → COMPLETED | FAILED | TIMED_OUT | CANCELLED`.
+Run lifecycle: `[PENDING →] QUEUED → ASSIGNED → [READY →] RUNNING → COMPLETED | FAILED | TIMED_OUT | CANCELLED`
+(PENDING: waiting for its experiment round; READY: synchronized run prepared, waiting for its start time).
+
+Heartbeat responses also carry `start` (coordinated start times) and
+`server_time` (for clock-offset estimation). Heartbeats carry `ready_runs`,
+`active_run` and the agent's clock offset, which back up the separate status calls.
 
 Failure handling:
 - **Lost messages.** An assignment is re-sent until the agent lists it as known,
   and the agent ignores run ids it has already seen. Results are retried until
   acknowledged, and duplicates are no-ops.
 - **Missed heartbeats.** An agent is ONLINE within 3 intervals, STALE up to 12,
-  then OFFLINE. Its runs are left alone, because a late result is still accepted.
+  then OFFLINE. An OFFLINE agent's in-progress runs, and its experiment runs
+  still in the queue, are marked FAILED so experiments don't wait forever. If the
+  agent comes back with a result, the real outcome replaces the FAILED state.
 - **Agent restart.** Detected by a new session id. Runs it had not started go back to
   the queue; runs it was executing are marked FAILED ("outcome unknown").
 - **Controller restart.** Agents get `409`, re-register, and drop results for runs
@@ -123,8 +201,11 @@ modules/
   metrics/                procfs/sysfs probe, sampler, system info
   benchmark-core/         Benchmark interface, BenchmarkRunner, ProcessRunner
   benchmark-adapters/cpu/ stress-ng adapter and output parser
-  controller/             agent registry, run lifecycle, HTTP API (JDK HttpServer)
-  agent/                  heartbeat loop, run worker, result retry
+  reporting/              statistics and experiment comparison reports
+  experiment-dsl/         Groovy experiment DSL -> experiment JSON
+  controller/             agent registry, run and experiment scheduling, HTTP API (JDK HttpServer)
+  agent/                  heartbeat loop, clock-offset estimation, run worker, result retry
+experiments/              example experiment definitions
   cli/                    `dbo` command
 ```
 
@@ -141,5 +222,7 @@ parameters are checked against allowlists before anything runs.
   (`cpu-thermal` on Pi, `x86_pkg_temp` on Intel). Missing sensors are left out rather than reported as zero.
 - Heartbeats keep running during a benchmark: one small HTTP request and a few
   procfs reads per interval. This is negligible for CPU runs, but worth measuring (§16.5).
+- The agent runs a no-op benchmark at startup. That warms the JVM, so a fresh
+  agent's first synchronized start is about 5 ms late instead of about 50 ms.
 - Pi throttling flags (`vcgencmd get_throttled`) are not collected yet. Use the
   frequency minimum as a proxy for now.

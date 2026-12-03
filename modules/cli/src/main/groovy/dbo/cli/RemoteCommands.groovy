@@ -6,7 +6,7 @@ import groovy.cli.picocli.CliBuilder
 
 import java.nio.file.Paths
 
-/** Talks to a controller: `dbo remote agents|runs|run|show|cancel`. */
+/** Talks to a controller: `dbo remote agents|runs|run|show|cancel|experiments|experiment ...`. */
 class RemoteCommands {
     static final List<String> TERMINAL = ['COMPLETED', 'FAILED', 'TIMED_OUT', 'CANCELLED']
 
@@ -15,9 +15,14 @@ class RemoteCommands {
 
     RemoteCommands(Main main) { this.main = main }
 
+    static final List<String> SUBCOMMANDS = ['agents', 'runs', 'run', 'show', 'cancel', 'experiments', 'experiment']
+
     int run(List<String> args) {
         String sub = args ? args[0] : null
-        def cli = new CliBuilder(usage: "dbo remote ${sub ?: '<agents|runs|run|show|cancel>'} [options]",
+        // `experiment` takes an action word: dbo remote experiment run|show|report|cancel
+        String action = sub == 'experiment' && args.size() > 1 ? args[1] : null
+        List<String> rest = args.drop(action ? 2 : 1)
+        def cli = new CliBuilder(usage: "dbo remote ${sub ?: '<' + SUBCOMMANDS.join('|') + '>'}${action ? ' ' + action : ''} [options]",
                                  stopAtNonOption: false, writer: new PrintWriter(main.err, true))
         cli.with {
             c longOpt: 'controller', args: 1, argName: 'url', 'Controller URL (else $DBO_CONTROLLER, default http://localhost:8420)'
@@ -30,12 +35,20 @@ class RemoteCommands {
             _ longOpt: 'no-metrics', 'run: disable sampling'
             _ longOpt: 'experiment', args: 1, argName: 'id', 'run: experiment id'
             _ longOpt: 'wait', 'run: wait for the result'
-            o longOpt: 'output', args: 1, argName: 'file', 'run --wait / show: write result JSON to file'
+            o longOpt: 'output', args: 1, argName: 'file', 'Write the result / report to a file'
+            f longOpt: 'file', args: 1, argName: 'file', 'experiment run: definition (.groovy DSL or .json)'
+            _ longOpt: 'benchmark', args: 1, argName: 'type', 'experiment run: benchmark type'
+            _ longOpt: 'agents', args: 1, argName: 'a,b,...', 'experiment run: target agents'
+            _ longOpt: 'mode', args: 1, argName: 'mode', 'experiment run: parallel | sequential | synchronized'
+            r longOpt: 'repetitions', args: 1, argName: 'n', 'experiment run: repetitions (default 1)'
+            _ longOpt: 'cooldown', args: 1, argName: 'seconds', 'experiment run: pause between rounds'
+            _ longOpt: 'name', args: 1, argName: 'name', 'experiment run: experiment name'
+            _ longOpt: 'format', args: 1, argName: 'fmt', 'experiment report: text | json | csv (default text)'
             h longOpt: 'help', 'Show this help'
         }
-        def o = cli.parse(args.drop(1))
+        def o = cli.parse(rest)
         if (!o) return Main.EXIT_USAGE
-        if (o.help || !(sub in ['agents', 'runs', 'run', 'show', 'cancel'])) {
+        if (o.help || !(sub in SUBCOMMANDS)) {
             cli.usage()
             return o.help ? Main.EXIT_OK : Main.EXIT_USAGE
         }
@@ -49,6 +62,11 @@ class RemoteCommands {
                 case 'run': return submit(client, o)
                 case 'show': return show(client, o)
                 case 'cancel': return cancel(client, o)
+                case 'experiments': return new ExperimentCommands(main, client, o).list()
+                case 'experiment':
+                    List<String> positional = o.arguments()
+                    if (!action) { main.err.println 'usage: dbo remote experiment run|show|report|cancel ...'; return Main.EXIT_USAGE }
+                    return new ExperimentCommands(main, client, o).run(action, positional)
             }
         } catch (IOException e) {
             main.err.println "error: cannot reach controller at ${client.base}: ${e.message ?: e.class.simpleName}"

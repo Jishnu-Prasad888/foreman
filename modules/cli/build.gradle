@@ -11,5 +11,6 @@ dependencies {
     implementation project(':benchmark-adapters:cpu')
     implementation project(':controller')
     implementation project(':agent')
+    implementation project(':experiment-dsl')
     implementation "org.apache.groovy:groovy-cli-picocli:${groovyVersion}"
 }

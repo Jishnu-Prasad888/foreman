@@ -27,15 +27,25 @@ class MetricsSampler {
         this.intervalMs = intervalMs
     }
 
-    synchronized void start() {
-        if (executor) throw new IllegalStateException('sampler already started')
-        startNanos = System.nanoTime()
-        lastCpu = probe.cpuTimes()
+    /**
+     * Creates the sampling thread and reads every sensor once, so that
+     * {@link #start} is cheap. Call it before a timed start; optional otherwise.
+     */
+    synchronized void warmUp() {
+        if (executor) return
         executor = Executors.newSingleThreadScheduledExecutor({ Runnable r ->
             Thread t = new Thread(r, 'dbo-metrics-sampler')
             t.daemon = true
             t
         } as ThreadFactory)
+        executor.submit({ probe.cpuTimes(); probe.cpuTemperatureC(); probe.averageFrequencyMhz() } as Runnable).get()
+    }
+
+    synchronized void start() {
+        if (startNanos) throw new IllegalStateException('sampler already started')
+        warmUp()
+        startNanos = System.nanoTime()
+        lastCpu = probe.cpuTimes()
         executor.scheduleAtFixedRate(this.&sampleOnce, intervalMs, intervalMs, TimeUnit.MILLISECONDS)
     }
 
