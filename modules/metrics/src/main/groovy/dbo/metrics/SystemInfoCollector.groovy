@@ -40,8 +40,28 @@ class SystemInfoCollector {
             cpu_temperature_c: probe.cpuTemperatureC(),
             cpu_frequency_mhz: probe.averageFrequencyMhz(),
             java_version     : System.getProperty('java.version'),
+            network_interfaces: networkInterfaces(),
         ]
         info.findAll { k, v -> v != null && v != [:] }
+    }
+
+    /** Non-loopback interfaces that are up, with link speed and duplex where the driver reports them. */
+    List<Map<String, Object>> networkInterfaces() {
+        files.list('/sys/class/net', '*').collect { it.fileName.toString() }.findAll { it != 'lo' }.collect { String dev ->
+            String base = "/sys/class/net/${dev}"
+            String state = files.readTrimmed("${base}/operstate")
+            if (state != 'up') return null
+            Map<String, Object> m = [name: dev, operstate: state]
+            String speed = files.readTrimmed("${base}/speed")
+            if (speed?.isInteger() && (speed as int) > 0) m.speed_mbps = speed as int
+            String duplex = files.readTrimmed("${base}/duplex")
+            if (duplex && duplex != 'unknown') m.duplex = duplex
+            String mtu = files.readTrimmed("${base}/mtu")
+            if (mtu?.isInteger()) m.mtu = mtu as int
+            m.type = java.nio.file.Files.isDirectory(files.resolve("${base}/wireless")) ? 'wireless' :
+                (java.nio.file.Files.exists(files.resolve("${base}/device")) ? 'physical' : 'virtual')
+            m
+        }.findAll { it != null }
     }
 
     String hostname() {

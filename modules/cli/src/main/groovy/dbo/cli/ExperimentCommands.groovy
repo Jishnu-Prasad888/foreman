@@ -69,6 +69,7 @@ class ExperimentCommands {
             }
         }
         Map params = new LinkedHashMap((d.parameters ?: [:]) as Map)
+        params.putAll(CliParams.parse(opts.ps ?: []))
         if (opts.benchmark) d.benchmark = opts.benchmark
         else if (positionalBenchmark) d.benchmark = positionalBenchmark
         if (opts.agents) d.targets = (opts.agents as String).split(',')*.trim().findAll()

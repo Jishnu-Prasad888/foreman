@@ -217,4 +217,38 @@ class ControllerStateSpec extends Specification {
         [agent_id: 'rpi5', benchmark: 'cpu', parameters: 'x']         | 400
         [agent_id: 'rpi5', benchmark: 'cpu', sample_interval_ms: 10]  | 400
     }
+
+    def "target_agent is resolved to the peer's address and services when the run is handed out"() {
+        given:
+        state.register([agent_id: 'client', session_id: 'sc'], '10.0.0.2')
+        state.register([agent_id: 'server', session_id: 'ss', services: [iperf3: [port: 5301, running: true]]], '10.0.0.9')
+        state.register([agent_id: 'nat', session_id: 'sn', advertise_address: 'pi.example.lan'], '172.16.0.1')
+
+        when:
+        state.submitRun([agent_id: 'client', benchmark: 'network', parameters: [target_agent: 'server', duration: 5]])
+        state.submitRun([agent_id: 'client', benchmark: 'latency', parameters: [target_agent: 'nat']])
+        def a = state.heartbeat([agent_id: 'client', session_id: 'sc']).assignments
+
+        then:
+        a[0].parameters == [target_agent: 'server', duration: 5, target_host: '10.0.0.9', target_services: [iperf3: [port: 5301, running: true]]]
+        a[1].parameters.target_host == 'pi.example.lan'
+        state.listAgents().find { it.agent_id == 'server' }.address == '10.0.0.9'
+    }
+
+    def "an unknown target agent is rejected up front"() {
+        given:
+        register()
+
+        when:
+        state.submitRun([agent_id: 'rpi5', benchmark: 'network', parameters: params])
+
+        then:
+        def e = thrown(ApiException)
+        e.status == status
+
+        where:
+        params                                        | status
+        [target_agent: 'ghost']                       | 404
+        [target_agent: 'rpi5', target_host: '1.2.3.4'] | 400
+    }
 }

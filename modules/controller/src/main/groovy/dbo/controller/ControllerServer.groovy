@@ -68,7 +68,7 @@ class ControllerServer {
     private void defineRoutes() {
         route('GET', '/api/health') { m, body -> [status: 'ok', version: Version.DBO, protocol: Version.PROTOCOL] }
 
-        route('POST', '/api/agent/register') { m, body -> state.register(body) }
+        route('POST', '/api/agent/register') { m, body, HttpExchange ex -> state.register(body, ex.remoteAddress?.address?.hostAddress) }
         route('POST', '/api/agent/heartbeat') { m, body -> state.heartbeat(body) }
         route('POST', '/api/agent/status') { m, body -> state.reportStatus(body) }
         route('POST', '/api/agent/result') { m, body -> state.acceptResult(body) }
@@ -115,7 +115,7 @@ class ControllerServer {
                     body = parsed as Map
                 }
             }
-            payload = route.handler.call(matched, body)
+            payload = route.handler.maximumNumberOfParameters == 3 ? route.handler.call(matched, body, ex) : route.handler.call(matched, body)
         } catch (ApiException e) {
             status = e.status
             payload = [error: e.message]

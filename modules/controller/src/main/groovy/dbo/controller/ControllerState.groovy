@@ -49,7 +49,7 @@ class ControllerState {
 
     // ---- agent-facing ------------------------------------------------------
 
-    synchronized Map<String, Object> register(Map payload) {
+    synchronized Map<String, Object> register(Map payload, String remoteAddress = null) {
         String agentId = requireId(payload.agent_id, 'agent_id')
         String sessionId = require(payload.session_id, 'session_id')
         Instant now = clock.instant()
@@ -61,7 +61,7 @@ class ControllerState {
             agentId: agentId, sessionId: sessionId,
             info: (payload.findAll { k, v -> !(k in ['agent_id', 'session_id']) }) as Map,
             registeredAt: existing?.sessionId == sessionId ? existing.registeredAt : now,
-            lastSeen: now)
+            lastSeen: now, remoteAddress: remoteAddress)
         log.info("agent ${agentId} registered (session ${sessionId})")
         [agent_id: agentId, heartbeat_interval_ms: heartbeatIntervalMs, server_time: now.toString()]
     }
@@ -92,7 +92,7 @@ class ControllerState {
                     r.state = RunState.ASSIGNED
                     r.assignedAt = now
                 }
-                assignments << r.assignment()
+                assignments << withTarget(r)
             }
 
         List<Map> start = mine.findAll { it.state == RunState.READY && it.scheduledStartAt && !it.cancelRequested }
@@ -154,6 +154,7 @@ class ControllerState {
         String benchmark = requireId(payload.benchmark, 'benchmark')
         Map params = parameters(payload)
         Long interval = sampleInterval(payload)
+        checkTargetAgent(params)
         String experimentId = payload.experiment_id ? requireId(payload.experiment_id, 'experiment_id') : 'adhoc'
 
         // Agents validate parameters themselves: the controller doesn't know adapters (§19.3).
@@ -203,6 +204,7 @@ class ControllerState {
         String benchmark = requireId(payload.benchmark, 'benchmark')
         Map params = parameters(payload)
         Long interval = sampleInterval(payload)
+        checkTargetAgent(params)
 
         def targets = payload.targets
         if (!(targets instanceof List) || !targets) {
@@ -369,6 +371,36 @@ class ControllerState {
     }
 
     // ---- internals ---------------------------------------------------------
+
+    /**
+     * A run may name another agent as its peer with the parameter
+     * {@code target_agent} (e.g. the iperf3 server for a network test). The
+     * controller resolves it when handing the run out, adding
+     * {@code target_host} and the peer's advertised {@code target_services};
+     * what they mean is up to the adapter.
+     */
+    private Map<String, Object> withTarget(RunRecord r) {
+        Map<String, Object> a = r.assignment()
+        String target = r.parameters.target_agent as String
+        if (!target) return a
+        AgentRecord peer = agents[target]
+        Map<String, Object> params = new LinkedHashMap<>(r.parameters)
+        if (peer?.reachableAddress) {
+            params.target_host = peer.reachableAddress
+            params.target_services = (peer.info.services ?: [:])
+        }
+        a.parameters = params
+        a
+    }
+
+    private void checkTargetAgent(Map params) {
+        if (!params.containsKey('target_agent')) return
+        def t = params.target_agent
+        if (!(t instanceof String) || !agents.containsKey(t)) throw new ApiException(404, "unknown target agent '${t}'")
+        if (params.containsKey('target_host') || params.containsKey('target_services')) {
+            throw new ApiException(400, 'target_host and target_services are filled in by the controller')
+        }
+    }
 
     private void cancel(RunRecord run, String reason) {
         if (run.state.terminal) return

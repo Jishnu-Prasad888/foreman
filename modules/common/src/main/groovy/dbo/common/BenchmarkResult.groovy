@@ -40,6 +40,8 @@ class BenchmarkResult {
      * the clock-offset estimate used and its uncertainty. Empty otherwise.
      */
     Map<String, Object> synchronization = [:]
+    /** Adapter-specific facts that are not measurements (network path, filesystem, ...). */
+    Map<String, Object> details = [:]
 
     RunStatus status
     String errorMessage
@@ -74,6 +76,7 @@ class BenchmarkResult {
             samples       : samples,
             environment   : environment,
             synchronization: synchronization,
+            details       : details,
             status        : status?.name(),
             error_message : errorMessage,
             warnings      : warnings,
@@ -101,6 +104,7 @@ class BenchmarkResult {
             samples: (m.samples ?: []) as List,
             environment: (m.environment ?: [:]) as Map,
             synchronization: (m.synchronization ?: [:]) as Map,
+            details: (m.details ?: [:]) as Map,
             status: m.status ? RunStatus.valueOf(m.status as String) : null,
             errorMessage: m.error_message,
             warnings: (m.warnings ?: []) as List,

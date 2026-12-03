@@ -86,6 +86,7 @@ class BenchmarkRunner {
             errorMessage = out.errorMessage
             warnings = out.warnings
             rawOutput = out.rawOutput
+            details = out.details
             measurements = out.measurements + MetricsSampler.summarize(result.samples)
         }
         result

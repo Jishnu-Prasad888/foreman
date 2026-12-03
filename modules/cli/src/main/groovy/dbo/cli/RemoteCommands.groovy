@@ -27,7 +27,8 @@ class RemoteCommands {
         cli.with {
             c longOpt: 'controller', args: 1, argName: 'url', 'Controller URL (else $DBO_CONTROLLER, default http://localhost:8420)'
             _ longOpt: 'token-file', args: 1, argName: 'file', 'Shared token file (else $DBO_TOKEN)'
-            a longOpt: 'agent', args: 1, argName: 'id', 'run: target agent'
+            a longOpt: 'agent', args: 1, argName: 'id', 'run: agent that runs the benchmark'
+            p longOpt: 'param', args: 1, argName: 'key=value', 'run / experiment run: benchmark parameter (repeatable), e.g. -p target_agent=srv'
             d longOpt: 'duration', args: 1, argName: 'seconds', 'run: workload duration'
             w longOpt: 'workers', args: 1, argName: 'n|all', 'run: worker count'
             m longOpt: 'method', args: 1, argName: 'name', 'run: stress-ng cpu method'
@@ -100,7 +101,7 @@ class RemoteCommands {
             main.err.println 'usage: dbo remote run <benchmark> --agent <id> [--duration s] [--workers n] [--wait]'
             return Main.EXIT_USAGE
         }
-        Map params = [:]
+        Map params = CliParams.parse(o.ps ?: [])
         if (o.duration) params.duration = o.duration
         if (o.workers) params.workers = o.workers
         if (o.method) params.cpuMethod = o.method

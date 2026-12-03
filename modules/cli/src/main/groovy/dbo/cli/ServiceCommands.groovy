@@ -54,11 +54,23 @@ class ServiceCommands {
             c longOpt: 'controller', args: 1, argName: 'url', 'Controller URL (else $DBO_CONTROLLER)'
             i longOpt: 'id', args: 1, argName: 'agent-id', 'Agent id (default: hostname)'
             _ longOpt: 'token-file', args: 1, argName: 'file', 'Shared token file (else $DBO_TOKEN)'
+            _ longOpt: 'storage-dir', args: 1, argName: 'dir', 'Directory storage tests may use (repeatable; default /var/tmp/dbo-bench)'
+            _ longOpt: 'max-storage-size', args: 1, argName: 'size', 'Largest storage test file (default 8G)'
+            _ longOpt: 'scratch-dir', args: 1, argName: 'dir', 'Temporary files (default $TMPDIR/dbo)'
+            _ longOpt: 'iperf-server', 'Run an iperf3 server so other agents can test throughput to this one'
+            _ longOpt: 'iperf-port', args: 1, argName: 'port', 'iperf3 server port (default 5201)'
+            _ longOpt: 'advertise-address', args: 1, argName: 'addr', 'Address peers should use to reach this agent'
             h longOpt: 'help', 'Show this help'
         }
         def o = cli.parse(args)
         if (!o) return Main.EXIT_USAGE
         if (o.help) { cli.usage(); return Main.EXIT_OK }
+
+        List<java.nio.file.Path> storageDirs = (o.'storage-dirs' ?: []).collect { java.nio.file.Paths.get(it as String).toAbsolutePath() }
+        Long maxStorage = o.'max-storage-size' ? dbo.benchmark.Sizes.parse(o.'max-storage-size' as String) : null
+        if (o.'max-storage-size' && !maxStorage) { main.err.println 'error: --max-storage-size must be a size like 4G'; return Main.EXIT_USAGE }
+        String iperfPort = o.'iperf-port' ?: '5201'
+        if (!iperfPort.isInteger()) { main.err.println 'error: --iperf-port must be a number'; return Main.EXIT_USAGE }
 
         String url = o.controller ?: main.env.DBO_CONTROLLER
         if (!url) { main.err.println 'error: --controller or $DBO_CONTROLLER is required'; return Main.EXIT_USAGE }
@@ -70,7 +82,17 @@ class ServiceCommands {
         String token = Tokens.resolve(o.'token-file' ?: null, main.env)
         if (!token) main.err.println 'warning: no token set; the controller will reject us unless it runs with --insecure-no-auth'
 
-        def agent = new Agent(id, new JsonHttpClient(url, token), main.registry).start()
+        def agent = new Agent(id, new JsonHttpClient(url, token), main.registry)
+        agent.contextFactory = {
+            def ctx = new dbo.benchmark.BenchmarkContext()
+            if (storageDirs) ctx.storageDirs = storageDirs
+            if (maxStorage) ctx.maxStorageBytes = maxStorage
+            if (o.'scratch-dir') ctx.scratchDir = java.nio.file.Paths.get(o.'scratch-dir' as String).toAbsolutePath()
+            ctx
+        }
+        if (o.'iperf-server') agent.iperfServer = new dbo.agent.IperfServer(iperfPort as int, o.'advertise-address' ?: null)
+        agent.advertiseAddress = o.'advertise-address' ?: null
+        agent.start()
         main.err.println "agent ${id} started, controller ${url}"
         blockUntilShutdown { agent.stop() }
         Main.EXIT_OK
