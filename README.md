@@ -1,9 +1,9 @@
 # Foreman — Distributed Benchmark Orchestrator (DBO)
 
 Runs, coordinates and records performance benchmarks across Raspberry Pis and
-Linux machines from one Groovy controller. Phases 1–3 are implemented: the
-local engine, remote agents, and multi-agent experiments with synchronized starts
-and comparison reports.
+Linux machines from one Groovy controller. Phases 1–4 are implemented: the
+local engine, remote agents, multi-agent experiments with synchronized starts
+and comparison reports, and CPU, memory, storage, network and latency benchmarks.
 
 ## Status
 
@@ -12,14 +12,16 @@ and comparison reports.
 | 1 | Local engine: `Benchmark` interface, stress-ng CPU adapter, JSON results, procfs metrics, CLI | **done** |
 | 2 | Agent: registration, heartbeat, remote execution, cancellation | **done** |
 | 3 | Multi-agent experiments: modes, prepare-and-start sync, repetitions, reports, DSL | **done** |
-| 4 | Memory / storage (fio) / network (iperf3) adapters | next |
-| 5 | Persistence and reporting | |
+| 4 | Memory (sysbench), storage (fio), network (iperf3), latency (ping) adapters | **done** |
+| 5 | Persistence and reporting | next |
 | 6 | Dashboard | |
 
 ## Requirements
 
 - JDK 17+ (builds target Java 17 bytecode so they run on Raspberry Pi OS)
-- `stress-ng` on the benchmark machine: `sudo apt install stress-ng`
+- The tools for the benchmarks you want, on each benchmark machine:
+  `sudo apt install stress-ng sysbench fio iperf3` (`ping` is usually present).
+  `dbo benchmark list` shows which are installed; agents advertise only those.
 
 ## Usage
 
@@ -33,10 +35,52 @@ dbo benchmark run cpu --method int64 --sample-interval 1000
 dbo sysinfo
 ```
 
-`run` options: `--duration <s>` (1–3600, default 60), `--workers <n|all>`
-(default all, max 4×cores), `--method <stress-ng cpu method>` (default
-`matrixprod`), `--sample-interval <ms>` (≥50, default 500), `--no-metrics`,
-`--no-raw`, `--experiment <id>`.
+Parameters are passed as `-p key=value` (repeatable). `--duration`, and for
+cpu `--workers` / `--method`, are shortcuts. Common options: `--sample-interval <ms>`
+(≥50, default 500), `--no-metrics`, `--no-raw`, `--output <file>`.
+
+```sh
+dbo benchmark run memory  -p threads=all -p operation=write -p duration=30
+dbo benchmark run storage --storage-dir /mnt/ssd/dbo -p pattern=randrw -p rwmixread=70 -p size=2G
+dbo benchmark run latency -p host=192.168.1.20 -p count=50
+dbo benchmark run network -p host=192.168.1.20 -p streams=4 -p duration=20
+```
+
+## Benchmarks
+
+| Type | Tool | Parameters (defaults) | Main measurements |
+|---|---|---|---|
+| `cpu` | stress-ng | `duration` 60, `workers` all, `cpuMethod` matrixprod | bogo ops/s (real and CPU time) |
+| `memory` | sysbench | `duration` 30, `threads` 1, `blockSize` 1M, `operation` write\|read, `accessMode` seq\|rnd | MiB/s, ops/s, latency avg/p95/max |
+| `storage` | fio | `pattern` randread (seqread, seqwrite, randread, randwrite, randrw), `blockSize` 4k / 1M for sequential, `size` 1G, `duration` 30, `ioDepth` 16, `numJobs` 1, `ioEngine` libaio, `direct` true, `rwmixread` 70, `directory` | read/write MiB/s, IOPS, mean latency, completion latency p50/p95/p99/p99.9 |
+| `network` | iperf3 | `target_agent` or `host`, `port` (advertised, else 5201), `duration` 10, `protocol` tcp\|udp, `streams` 1, `bitrate` 100M (UDP), `direction` upload\|download\|bidir | TCP: sent/received Mbit/s, retransmits; UDP: Mbit/s, jitter, loss; CPU on both ends |
+| `latency` | ping | `target_agent` or `host`, `count` 20, `interval` 0.2 s, `packetSize` 56, `timeout` 1 s | RTT min/avg/max, jitter (mdev), loss % |
+
+Every adapter rejects unknown parameters, so a typo fails before anything runs.
+Each records its tool version, its exact command and the raw tool output.
+
+**Storage safety (§6.3).** Tests are file-based only; raw block devices are never
+used. The test file's directory must resolve, after following symlinks, inside
+one of the agent's `--storage-dir`s (default `/var/tmp/dbo-bench`). The size is
+capped by `--max-storage-size` (default 8G). Free space (size + 512 MiB) is
+checked first, and the test file and fio's output are deleted afterwards,
+whether the run succeeded or not. The result's `details` names the
+filesystem and device tested.
+
+**Network targets.** Start the server side with `dbo agent --iperf-server`
+(`--iperf-port`, default 5201): it keeps an `iperf3 -s` running, the only
+listening port an agent opens, and opt-in. A run or experiment with
+`-p target_agent=<id>` gets that agent's address (`--advertise-address`, else the
+address the controller sees it connect from) and advertised port filled in by
+the controller. One iperf3 server serves one test at a time, so run several
+clients against the same server in `sequential` mode. Network results record the
+route, the outgoing interface's type, link speed, duplex and MTU, and its error
+and drop counters before and after the test (§6.4). Every result's environment
+lists the machine's up interfaces.
+
+**Caveat on memory reads.** sysbench's read loop is easily optimized, and on many
+CPUs it reports cache-level rather than DRAM bandwidth. Writes and random access
+are more representative.
 
 Exit codes: `0` completed, `1` the run failed or timed out (the result is
 still written), `2` usage or validation error (nothing ran).
@@ -53,7 +97,10 @@ dbo controller --port 8420 --data-dir ./dbo-data
 
 # each Pi
 export DBO_TOKEN=... DBO_CONTROLLER=http://controller-host:8420
-dbo agent --id rpi5-node-01            # id defaults to the hostname
+dbo agent --id rpi5-node-01 --storage-dir /mnt/ssd/dbo-bench   # id defaults to the hostname
+
+# a machine other agents measure network throughput against
+dbo agent --id x86-server --iperf-server
 
 # anywhere
 export DBO_TOKEN=... DBO_CONTROLLER=http://controller-host:8420
@@ -184,6 +231,7 @@ nothing about benchmark tools; an invalid run fails with the adapter's message.
 Each run writes one JSON document (`schema_version: 1`):
 
 - `benchmark`: type, tool, tool version, validated parameters, and the exact argv run
+- `details`: adapter-specific facts that aren't measurements (filesystem tested, network route and interface)
 - `execution`: wall-clock `started_at`/`finished_at` for correlating machines, and
   `duration_seconds` from the monotonic clock for elapsed time
 - `measurements`: `{name: {value, unit, source}}`, covering tool metrics (`bogo_ops_per_second_real_time`, …)
@@ -200,7 +248,11 @@ modules/
   common/                 result model, JSON, ids
   metrics/                procfs/sysfs probe, sampler, system info
   benchmark-core/         Benchmark interface, BenchmarkRunner, ProcessRunner
-  benchmark-adapters/cpu/ stress-ng adapter and output parser
+  benchmark-adapters/
+    cpu/                  stress-ng
+    memory/               sysbench memory
+    storage/              fio, with directory confinement and cleanup
+    network/              iperf3 and ping, plus network-path recording
   reporting/              statistics and experiment comparison reports
   experiment-dsl/         Groovy experiment DSL -> experiment JSON
   controller/             agent registry, run and experiment scheduling, HTTP API (JDK HttpServer)

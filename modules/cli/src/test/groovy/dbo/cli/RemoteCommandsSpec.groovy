@@ -186,10 +186,10 @@ class RemoteCommandsSpec extends Specification {
         def files = java.nio.file.Files.list(dir).filter { it.toString().endsWith('.groovy') }.toList()
 
         expect:
-        files.size() >= 2
+        files.size() >= 5
         files.every { f ->
             def p = dbo.dsl.ExperimentDsl.parse(java.nio.file.Files.readString(f), f.fileName.toString())
-            p.benchmark == 'cpu' && p.targets.size() == 2
+            p.benchmark in Main.defaultRegistry().all()*.name && p.targets.size() == 2
         }
     }
 }
