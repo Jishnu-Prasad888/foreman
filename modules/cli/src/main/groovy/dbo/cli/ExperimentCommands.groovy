@@ -23,7 +23,7 @@ class ExperimentCommands {
     }
 
     int list() {
-        def r = check(client.get('/api/experiments'))
+        def r = check(client.get('/api/experiments' + HistoryCommands.query([limit: opts.limit ?: null])))
         if (r == null) return Main.EXIT_RUN_FAILED
         main.out.print ReportFormatter.table(
             ['EXPERIMENT', 'NAME', 'BENCHMARK', 'MODE', 'TARGETS', 'STATE', 'RUNS OK', 'CREATED'],
@@ -69,6 +69,7 @@ class ExperimentCommands {
             }
         }
         Map params = new LinkedHashMap((d.parameters ?: [:]) as Map)
+        params.putAll(CliParams.parse(opts.ps ?: []))
         if (opts.benchmark) d.benchmark = opts.benchmark
         else if (positionalBenchmark) d.benchmark = positionalBenchmark
         if (opts.agents) d.targets = (opts.agents as String).split(',')*.trim().findAll()

@@ -53,6 +53,10 @@ class Agent {
     Closure<BenchmarkContext> contextFactory = { new BenchmarkContext() }
     /** Longest a prepared run waits for its start time before giving up. */
     Duration maxStartWait = Duration.ofMinutes(15)
+    /** Optional iperf3 server for other agents' network tests. */
+    IperfServer iperfServer
+    /** Address other agents should use to reach this one; default: the address the controller sees. */
+    String advertiseAddress
 
     volatile long heartbeatIntervalMs = 2000
     private volatile boolean registered
@@ -113,6 +117,7 @@ class Agent {
     }
 
     void stop() {
+        iperfServer?.stop()
         liveRuns.values()*.cancel()
         scheduler.shutdownNow()
         worker.shutdown()
@@ -131,6 +136,7 @@ class Agent {
     private void tick() {
         boolean failed = false
         try {
+            iperfServer?.ensureRunning()
             if (!registered) register()
             heartbeat()
             flushResults()
@@ -161,6 +167,8 @@ class Agent {
          memory       : env.memory,
          capabilities : registry.all().findAll { runner.which(it.tool) }*.name,
          benchmarks   : registry.all().collectEntries { [(it.name): [tool: it.tool, available: runner.which(it.tool) != null]] },
+         services     : iperfServer ? [iperf3: iperfServer.describe()] : [:],
+         advertise_address: advertiseAddress,
          environment  : env]
     }
 
@@ -202,8 +210,10 @@ class Agent {
             memory_usage      : memUsed,
             load_1m           : probe.loadAverage().load_1m,
             cpu_temperature_c : probe.cpuTemperatureC(),
+            cpu_frequency_mhz : probe.averageFrequencyMhz(),
             clock_offset_ms   : clock?.offsetMs,
             clock_rtt_ms      : clock?.rttMs,
+            services          : iperfServer ? [iperf3: iperfServer.describe()] : [:],
             known_runs        : (liveRuns.keySet() + unsentResults.keySet()) as List,
             ready_runs        : startSignals.keySet() as List,
         ])

@@ -1,4 +1,7 @@
+apply plugin: 'java-test-fixtures'
+
 dependencies {
     api project(':common')
     api project(':metrics')
+    testFixturesImplementation "org.apache.groovy:groovy:${groovyVersion}"
 }

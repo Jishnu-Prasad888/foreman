@@ -12,4 +12,6 @@ class AdapterOutput {
     List<Measurement> measurements = []
     List<String> warnings = []
     String rawOutput
+    /** Non-numeric facts about the run, e.g. the network path or the filesystem tested. */
+    Map<String, Object> details = [:]
 }

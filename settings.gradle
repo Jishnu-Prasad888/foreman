@@ -4,6 +4,9 @@ include 'common'
 include 'metrics'
 include 'benchmark-core'
 include 'benchmark-adapters:cpu'
+include 'benchmark-adapters:memory'
+include 'benchmark-adapters:storage'
+include 'benchmark-adapters:network'
 include 'reporting'
 include 'experiment-dsl'
 include 'controller'
@@ -15,6 +18,9 @@ project(':metrics').projectDir = file('modules/metrics')
 project(':benchmark-core').projectDir = file('modules/benchmark-core')
 project(':benchmark-adapters').projectDir = file('modules/benchmark-adapters')
 project(':benchmark-adapters:cpu').projectDir = file('modules/benchmark-adapters/cpu')
+project(':benchmark-adapters:memory').projectDir = file('modules/benchmark-adapters/memory')
+project(':benchmark-adapters:storage').projectDir = file('modules/benchmark-adapters/storage')
+project(':benchmark-adapters:network').projectDir = file('modules/benchmark-adapters/network')
 project(':experiment-dsl').projectDir = file('modules/experiment-dsl')
 project(':reporting').projectDir = file('modules/reporting')
 project(':controller').projectDir = file('modules/controller')

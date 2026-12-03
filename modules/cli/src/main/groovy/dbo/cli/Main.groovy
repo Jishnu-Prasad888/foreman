@@ -1,6 +1,11 @@
 package dbo.cli
 
 import dbo.adapters.cpu.StressNgCpuBenchmark
+import dbo.adapters.memory.SysbenchMemoryBenchmark
+import dbo.adapters.network.IperfNetworkBenchmark
+import dbo.adapters.network.PingLatencyBenchmark
+import dbo.adapters.storage.FioStorageBenchmark
+import dbo.benchmark.Sizes
 import dbo.benchmark.BenchmarkContext
 import dbo.benchmark.BenchmarkRegistry
 import dbo.benchmark.BenchmarkRunner
@@ -20,6 +25,7 @@ import java.nio.file.Paths
  * dbo agent --controller <url>         start an agent
  * dbo remote agents|runs|run|show|cancel
  * dbo remote experiments | experiment run|show|report|cancel
+ * dbo remote history|compare|metrics  results across runs, from the database
  */
 class Main {
     static final int EXIT_OK = 0
@@ -40,7 +46,12 @@ class Main {
     }
 
     static BenchmarkRegistry defaultRegistry() {
-        new BenchmarkRegistry().register(new StressNgCpuBenchmark())
+        new BenchmarkRegistry()
+            .register(new StressNgCpuBenchmark())
+            .register(new SysbenchMemoryBenchmark())
+            .register(new FioStorageBenchmark())
+            .register(new IperfNetworkBenchmark())
+            .register(new PingLatencyBenchmark())
     }
 
     static void main(String[] args) {
@@ -52,7 +63,7 @@ class Main {
     int run(List<String> args) {
         switch (args.take(2)) {
             case { it == ['benchmark', 'list'] }: return listBenchmarks()
-            case { it == ['benchmark', 'run'] }: return runBenchmark(args.drop(2))
+            case { it == ['benchmark', 'run'] }: return guarded { runBenchmark(args.drop(2)) }
             case { it.take(1) == ['sysinfo'] }: out.println(Json.write(new SystemInfoCollector().collect())); return EXIT_OK
             case { it.take(1) == ['controller'] }: return guarded { new ServiceCommands(this).controller(args.drop(1)) }
             case { it.take(1) == ['agent'] }: return guarded { new ServiceCommands(this).agent(args.drop(1)) }
@@ -79,27 +90,34 @@ class Main {
                    dbo controller [options]                  start the controller
                    dbo agent --controller <url> [options]    start an agent
                    dbo remote agents                         list registered agents
-                   dbo remote runs                           list runs
+                   dbo remote runs [--agent a] [--benchmark b] [--experiment e] [--limit n]
                    dbo remote run <type> --agent <id> [--wait] [options]
                    dbo remote show <run-id> [--output file]
                    dbo remote cancel <run-id>
                    dbo remote experiments                    list experiments
                    dbo remote experiment run (--file exp.groovy | <type> --agents a,b) [--mode m] [--repetitions n] [--wait]
                    dbo remote experiment show|report|cancel <experiment-id> [--format text|json|csv] [--output file]
+                   dbo remote history <type> --metric <name> [--agent id]   one metric over time
+                   dbo remote compare <type> --agents a,b                   devices across all their runs
+                   dbo remote metrics <type>                                metric names recorded
             Authentication: set DBO_TOKEN (or --token-file) to the same secret on controller, agents and CLI.'''.stripIndent()
     }
 
     private int listBenchmarks() {
-        registry.all().each { out.println "${it.name.padRight(10)} ${it.tool}" }
+        def runner = new BenchmarkContext().processRunner
+        registry.all().each { out.println "${it.name.padRight(10)} ${it.tool.padRight(10)} ${runner.which(it.tool) ? 'installed' : 'not installed'}" }
         EXIT_OK
     }
 
     private int runBenchmark(List<String> args) {
         def cli = new CliBuilder(usage: 'dbo benchmark run <type> [options]', stopAtNonOption: false, writer: new PrintWriter(err, true))
         cli.with {
-            d longOpt: 'duration', args: 1, argName: 'seconds', 'Workload duration (default 60)'
-            w longOpt: 'workers', args: 1, argName: 'n|all', 'Worker count (default all)'
-            m longOpt: 'method', args: 1, argName: 'name', 'stress-ng cpu method (default matrixprod)'
+            p longOpt: 'param', args: 1, argName: 'key=value', 'Benchmark parameter (repeatable), e.g. -p pattern=randwrite'
+            d longOpt: 'duration', args: 1, argName: 'seconds', 'Shortcut for -p duration=...'
+            w longOpt: 'workers', args: 1, argName: 'n|all', 'cpu: shortcut for -p workers=...'
+            m longOpt: 'method', args: 1, argName: 'name', 'cpu: shortcut for -p cpuMethod=...'
+            _ longOpt: 'storage-dir', args: 1, argName: 'dir', 'storage: allowed test directory (default /var/tmp/dbo-bench)'
+            _ longOpt: 'max-storage-size', args: 1, argName: 'size', 'storage: largest test file (default 8G)'
             o longOpt: 'output', args: 1, argName: 'file', 'Write result JSON to file instead of stdout'
             _ longOpt: 'sample-interval', args: 1, argName: 'ms', 'Metrics sampling interval (default 500)'
             _ longOpt: 'no-metrics', 'Disable procfs/sysfs sampling'
@@ -122,7 +140,7 @@ class Main {
             return EXIT_USAGE
         }
 
-        Map<String, Object> config = [:]
+        Map<String, Object> config = CliParams.parse(opts.ps ?: [])
         if (opts.duration) config.duration = opts.duration
         if (opts.workers) config.workers = opts.workers
         if (opts.method) config.cpuMethod = opts.method
@@ -138,6 +156,12 @@ class Main {
         }
 
         def context = new BenchmarkContext(experimentId: opts.experiment ?: 'adhoc')
+        if (opts.'storage-dir') context.storageDirs = [Paths.get(opts.'storage-dir' as String).toAbsolutePath()]
+        if (opts.'max-storage-size') {
+            Long max = Sizes.parse(opts.'max-storage-size' as String)
+            if (!max) { err.println "error: --max-storage-size must be a size like 4G"; return EXIT_USAGE }
+            context.maxStorageBytes = max
+        }
         BenchmarkResult result
         try {
             err.println "running ${benchmark.name} (${benchmark.tool}) ..."

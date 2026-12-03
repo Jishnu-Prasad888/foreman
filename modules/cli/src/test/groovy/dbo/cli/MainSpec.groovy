@@ -8,10 +8,23 @@ class MainSpec extends Specification {
     def errBuf = new ByteArrayOutputStream()
     def main = new Main(Main.defaultRegistry(), new PrintStream(outBuf, true), new PrintStream(errBuf, true))
 
-    def "lists benchmarks"() {
+    def "lists every benchmark with its tool"() {
         expect:
         main.run(['benchmark', 'list']) == 0
-        outBuf.toString().contains('stress-ng')
+        ['cpu', 'memory', 'storage', 'network', 'latency'].every { b -> outBuf.toString().readLines().any { it.startsWith(b) } }
+        outBuf.toString().contains('fio')
+    }
+
+    def "malformed --param is a usage error"() {
+        expect:
+        main.run(['benchmark', 'run', 'memory', '-p', 'nonsense']) == Main.EXIT_USAGE
+        errBuf.toString().contains('key=value')
+    }
+
+    def "storage refuses a directory outside the allowed one"() {
+        expect:
+        main.run(['benchmark', 'run', 'storage', '--storage-dir', '/tmp/dbo-allowed', '-p', 'directory=/etc']) == Main.EXIT_USAGE
+        errBuf.toString().contains('outside the allowed storage directories')
     }
 
     def "unknown benchmark type is a usage error"() {

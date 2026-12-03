@@ -10,6 +10,7 @@ import dbo.common.Measurement
 import dbo.common.http.JsonHttpClient
 import dbo.controller.ControllerServer
 import dbo.controller.ControllerState
+import dbo.controller.store.JdbcStore
 import spock.lang.Specification
 import spock.lang.TempDir
 import spock.util.concurrent.PollingConditions
@@ -34,6 +35,7 @@ class RemoteCommandsSpec extends Specification {
     Path tmp
 
     ControllerServer server
+    JdbcStore store
     Agent agent
     Agent agent2
     String url
@@ -46,7 +48,8 @@ class RemoteCommandsSpec extends Specification {
     }
 
     def setup() {
-        server = new ControllerServer(new ControllerState(Clock.systemUTC(), 100), new InetSocketAddress('127.0.0.1', 0), 'secret').start()
+        store = JdbcStore.sqlite(tmp.resolve('dbo.db'))
+        server = new ControllerServer(new ControllerState(Clock.systemUTC(), 100, store), new InetSocketAddress('127.0.0.1', 0), 'secret').start()
         url = "http://127.0.0.1:${server.port}"
         agent = new Agent('node-1', new JsonHttpClient(url, 'secret'), new BenchmarkRegistry().register(new NoopBenchmark())).start()
         agent2 = new Agent('node-2', new JsonHttpClient(url, 'secret'), new BenchmarkRegistry().register(new NoopBenchmark())).start()
@@ -57,6 +60,7 @@ class RemoteCommandsSpec extends Specification {
         agent?.stop()
         agent2?.stop()
         server?.stop()
+        store?.close()
     }
 
     def "lists agents"() {
@@ -186,10 +190,61 @@ class RemoteCommandsSpec extends Specification {
         def files = java.nio.file.Files.list(dir).filter { it.toString().endsWith('.groovy') }.toList()
 
         expect:
-        files.size() >= 2
+        files.size() >= 5
         files.every { f ->
             def p = dbo.dsl.ExperimentDsl.parse(java.nio.file.Files.readString(f), f.fileName.toString())
-            p.benchmark == 'cpu' && p.targets.size() == 2
+            p.benchmark in Main.defaultRegistry().all()*.name && p.targets.size() == 2
         }
+    }
+
+    def "history, compare and filtered runs come from the database"() {
+        given:
+        def env = [DBO_TOKEN: 'secret', DBO_CONTROLLER: url]
+        [5, 7].each { d ->
+            assert cli(env).run(['remote', 'experiment', 'run', 'noop', '--agents', 'node-1,node-2', '-p', "duration=${d}".toString(),
+                                 '-r', '2', '--no-metrics', '--wait']) == 0
+        }
+
+        when:
+        int code = cli(env).run(['remote', 'compare', 'noop', '--agents', 'node-1,node-2'])
+        String text = outBuf.toString()
+
+        then:
+        code == 0
+        text.contains('over 8 completed run(s)')
+        text.contains('Parameters [duration:5]')
+        text.contains('node-2/node-1')
+
+        when:
+        code = cli(env).run(['remote', 'compare', 'noop', '--agents', 'node-1,node-2', '--format', 'csv'])
+        def csv = outBuf.toString().readLines()
+
+        then:
+        code == 0
+        csv[0] == 'benchmark,parameters,metric,unit,agent_id,n,mean,stddev,relative_to_first'
+        csv.count { it.contains('duration_param') } == 4
+
+        when:
+        code = cli(env).run(['remote', 'history', 'noop', '--metric', 'duration_param', '--agent', 'node-2', '--format', 'csv'])
+        def hist = outBuf.toString().readLines()
+
+        then:
+        code == 0
+        hist.size() == 5
+        hist.drop(1).every { it.contains(',node-2,noop,duration_param,') && it.contains('test-1.0') }
+
+        when:
+        code = cli(env).run(['remote', 'runs', '--agent', 'node-1', '--limit', '3'])
+
+        then:
+        code == 0
+        outBuf.toString().readLines().size() == 4
+
+        when:
+        code = cli(env).run(['remote', 'metrics', 'noop'])
+
+        then:
+        code == 0
+        outBuf.toString().trim() == 'duration_param'
     }
 }

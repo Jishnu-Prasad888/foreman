@@ -121,4 +121,23 @@ class SystemProbeSpec extends Specification {
         samples.size() >= 2
         samples.every { it.t_ms instanceof Long }
     }
+
+    def "lists up, non-loopback interfaces with link details"() {
+        given:
+        write('/sys/class/net/lo/operstate', 'unknown')
+        write('/sys/class/net/eth0/operstate', 'up')
+        write('/sys/class/net/eth0/speed', '1000')
+        write('/sys/class/net/eth0/duplex', 'full')
+        write('/sys/class/net/eth0/mtu', '1500')
+        write('/sys/class/net/eth0/device/uevent', '')
+        write('/sys/class/net/wlan0/operstate', 'up')
+        write('/sys/class/net/wlan0/speed', '-1')
+        write('/sys/class/net/wlan0/wireless/x', '')
+        write('/sys/class/net/eth1/operstate', 'down')
+
+        expect:
+        new SystemInfoCollector(new SystemFiles(root)).networkInterfaces() == [
+            [name: 'eth0', operstate: 'up', speed_mbps: 1000, duplex: 'full', mtu: 1500, type: 'physical'],
+            [name: 'wlan0', operstate: 'up', type: 'wireless']]
+    }
 }

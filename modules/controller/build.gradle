@@ -1,4 +1,16 @@
 dependencies {
     api project(':common')
     implementation project(':reporting')
+    implementation "org.apache.groovy:groovy-sql:${groovyVersion}"
+    // SQLite ships native libraries for x86-64 and aarch64 (Raspberry Pi OS 64-bit).
+    implementation 'org.xerial:sqlite-jdbc:3.47.1.0'
+    implementation 'org.postgresql:postgresql:42.7.4'
+}
+
+// The dashboard (dashboard/, React) is built with npm separately; when its
+// output exists it is packaged into the jar and served by the controller.
+def dashboardDist = rootProject.file('dashboard/dist')
+processResources {
+    inputs.dir(dashboardDist).optional()
+    from(dashboardDist) { into 'dbo-dashboard' }
 }
