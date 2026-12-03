@@ -1,9 +1,10 @@
 # Foreman — Distributed Benchmark Orchestrator (DBO)
 
 Runs, coordinates and records performance benchmarks across Raspberry Pis and
-Linux machines from one Groovy controller. Phases 1–4 are implemented: the
+Linux machines from one Groovy controller. Phases 1–5 are implemented: the
 local engine, remote agents, multi-agent experiments with synchronized starts
-and comparison reports, and CPU, memory, storage, network and latency benchmarks.
+and comparison reports, CPU, memory, storage, network and latency benchmarks,
+and a database (SQLite or PostgreSQL) with history and cross-run device comparisons.
 
 ## Status
 
@@ -13,8 +14,8 @@ and comparison reports, and CPU, memory, storage, network and latency benchmarks
 | 2 | Agent: registration, heartbeat, remote execution, cancellation | **done** |
 | 3 | Multi-agent experiments: modes, prepare-and-start sync, repetitions, reports, DSL | **done** |
 | 4 | Memory (sysbench), storage (fio), network (iperf3), latency (ping) adapters | **done** |
-| 5 | Persistence and reporting | next |
-| 6 | Dashboard | |
+| 5 | Persistence (SQLite / PostgreSQL), restart recovery, history, device comparisons, CSV/JSON export | **done** |
+| 6 | Dashboard | next |
 
 ## Requirements
 
@@ -93,7 +94,7 @@ a command-line argument (anyone on the machine can read those from the process l
 ```sh
 # controller (any machine)
 export DBO_TOKEN=$(head -c 24 /dev/urandom | base64)
-dbo controller --port 8420 --data-dir ./dbo-data
+dbo controller --port 8420 --data-dir ./dbo-data      # or --db jdbc:postgresql://...
 
 # each Pi
 export DBO_TOKEN=... DBO_CONTROLLER=http://controller-host:8420
@@ -177,9 +178,48 @@ throttling), and tool warnings. CSV gives one row per run per measurement.
 Experiment states: `QUEUED → RUNNING → COMPLETED | PARTIAL | FAILED | CANCELLED`
 (PARTIAL: finished, but some runs did not complete).
 
-Results are also written to `<data-dir>/results/<run_id>.json`. Run state is
-held in memory until the database arrives in Phase 5, so restarting the
-controller forgets queued and running runs.
+## Database, history and comparisons
+
+The controller writes every change to a database before answering, so it can be
+stopped or killed at any point and pick up where it was:
+
+```sh
+dbo controller --data-dir ./dbo-data                     # SQLite: ./dbo-data/dbo.db (default)
+DBO_DB_PASSWORD=... dbo controller --db jdbc:postgresql://db-host/dbo --db-user dbo
+```
+
+SQLite is a single file and fine on a Raspberry Pi; PostgreSQL suits a shared or
+long-lived controller. The schema is created and migrated on startup
+(`schema_version` table). Tables:
+
+| Table | Holds |
+|---|---|
+| `agents` | registration: hardware, CPU, cores, memory, OS, kernel, agent version, address, full description (JSON) |
+| `experiments` | the definition as submitted, mode, repetitions, state and scheduling progress |
+| `runs` | one execution: agent, parameters, state, timestamps, tool version, error, full result JSON |
+| `measurements` | one row per run and metric (`metric_name`, `metric_value`, `unit`, `source`) for queries across runs |
+
+Definitions and runs are separate, so the same experiment can be run again
+and compared over time. Raw tool output stays in the stored result.
+
+```sh
+# one metric over time, per agent and per tool version
+dbo remote history cpu --metric bogo_ops_per_second_real_time [--agent rpi5-node-01] [--format csv]
+
+# devices across all their completed runs, grouped by identical parameters
+dbo remote compare storage --agents rpi4-node-01,rpi5-node-01 [--format csv|json]
+
+dbo remote metrics storage                     # metric names recorded for a benchmark
+dbo remote runs --agent rpi5-node-01 --benchmark cpu --limit 20
+dbo remote experiments --limit 20
+```
+
+`compare` only puts runs side by side if their parameters are the same
+(`target_host` and `target_services` are ignored, since the controller fills
+them in). It shows mean ± sd (n) and the ratio to the first agent, and it warns
+about differing tool versions, kernels or governors, fewer than 3 runs, or noisy
+repetitions. `history` breaks statistics down by tool version, because a tool
+upgrade is the usual cause of a step change.
 
 ### Protocol
 
@@ -201,6 +241,10 @@ carries runs to start and runs to cancel.
 | `GET /api/experiments`, `GET /api/experiments/{id}` | user | experiment state and its runs |
 | `GET /api/experiments/{id}/report` | user | comparison report (JSON) |
 | `POST /api/experiments/{id}/cancel` | user | cancel all of its unfinished runs |
+| `GET /api/runs?agent=&benchmark=&experiment=&limit=` | user | stored runs, newest first, filtered |
+| `GET /api/history?benchmark=&metric=&agent=&limit=` | user | one metric across completed runs, with per-agent and per-tool-version statistics |
+| `GET /api/compare?benchmark=&agents=a,b&limit=` | user | devices compared across all their runs, grouped by parameters |
+| `GET /api/metrics?benchmark=&agent=` | user | metric names recorded |
 
 Run lifecycle: `[PENDING →] QUEUED → ASSIGNED → [READY →] RUNNING → COMPLETED | FAILED | TIMED_OUT | CANCELLED`
 (PENDING: waiting for its experiment round; READY: synchronized run prepared, waiting for its start time).
@@ -219,8 +263,11 @@ Failure handling:
   agent comes back with a result, the real outcome replaces the FAILED state.
 - **Agent restart.** Detected by a new session id. Runs it had not started go back to
   the queue; runs it was executing are marked FAILED ("outcome unknown").
-- **Controller restart.** Agents get `409`, re-register, and drop results for runs
-  the controller no longer knows (the JSON is logged on the agent).
+- **Controller restart.** Agents, experiments and unfinished runs are reloaded
+  from the database. Agents keep their sessions and carry on heartbeating, and
+  results they finished during the outage are delivered by their retry loop.
+  Reloaded agents count as STALE, not OFFLINE, until they have had time to
+  heartbeat, so the controller's own downtime doesn't fail their runs.
 
 One run executes at a time per agent, so workloads never contend with each
 other. Parameter validation happens on the agent, because the controller knows
@@ -253,12 +300,13 @@ modules/
     memory/               sysbench memory
     storage/              fio, with directory confinement and cleanup
     network/              iperf3 and ping, plus network-path recording
-  reporting/              statistics and experiment comparison reports
+  reporting/              statistics, experiment reports, cross-run device comparisons, metric history
   experiment-dsl/         Groovy experiment DSL -> experiment JSON
-  controller/             agent registry, run and experiment scheduling, HTTP API (JDK HttpServer)
+  controller/             agent registry, run and experiment scheduling, HTTP API (JDK HttpServer),
+                          SQLite/PostgreSQL store (store/)
   agent/                  heartbeat loop, clock-offset estimation, run worker, result retry
-experiments/              example experiment definitions
   cli/                    `dbo` command
+experiments/              example experiment definitions
 ```
 
 `BenchmarkRunner` handles timing, environment capture and sampling, so every
@@ -278,3 +326,13 @@ parameters are checked against allowlists before anything runs.
   agent's first synchronized start is about 5 ms late instead of about 50 ms.
 - Pi throttling flags (`vcgencmd get_throttled`) are not collected yet. Use the
   frequency minimum as a proxy for now.
+
+## Development
+
+```sh
+./gradlew build            # all tests; persistence tests run on SQLite
+# the same persistence tests on PostgreSQL:
+docker run -d --rm --name dbo-pg -e POSTGRES_PASSWORD=dbotest -e POSTGRES_DB=dbo_test -p 127.0.0.1:55432:5432 postgres:16-alpine
+DBO_TEST_POSTGRES_URL=jdbc:postgresql://127.0.0.1:55432/dbo_test DBO_TEST_POSTGRES_USER=postgres \
+  DBO_TEST_POSTGRES_PASSWORD=dbotest ./gradlew :controller:test
+```
