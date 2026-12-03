@@ -75,7 +75,6 @@ class StressNgCpuBenchmark implements Benchmark {
     @Override
     AdapterOutput execute(BenchmarkContext context, Map<String, Object> c) {
         def out = new AdapterOutput(command: buildCommand(c))
-        out.toolVersion = toolVersion(context)
 
         Duration timeout = Duration.ofSeconds((c.duration as int) + context.timeoutGraceSeconds)
         ProcessOutcome p = context.processRunner.run(out.command, timeout, context.cancellation)
@@ -104,13 +103,10 @@ class StressNgCpuBenchmark implements Benchmark {
         out
     }
 
-    private static String toolVersion(BenchmarkContext context) {
-        try {
-            StressNgMetricsParser.parseVersion(
-                context.processRunner.run([EXECUTABLE, '--version'], Duration.ofSeconds(10), context.cancellation).output)
-        } catch (Exception ignored) {
-            null
-        }
+    @Override
+    String detectToolVersion(BenchmarkContext context) {
+        StressNgMetricsParser.parseVersion(
+            context.processRunner.run([EXECUTABLE, '--version'], Duration.ofSeconds(10), context.cancellation).output)
     }
 
     private static Integer asInt(Object v) {

@@ -33,6 +33,8 @@ class AgentControllerSpec extends Specification {
             c
         }
 
+        String detectToolVersion(BenchmarkContext ctx) { 'test-1.0' }
+
         AdapterOutput execute(BenchmarkContext ctx, Map<String, Object> c) {
             def p = ctx.processRunner.run(['sleep', c.seconds.toString()], Duration.ofSeconds(60), ctx.cancellation)
             new AdapterOutput(command: ['sleep', c.seconds.toString()], exitCode: p.exitCode,

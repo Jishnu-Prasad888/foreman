@@ -19,6 +19,9 @@ interface Benchmark {
      */
     Map<String, Object> validate(Map<String, Object> configuration, BenchmarkContext context)
 
+    /** Version of the underlying tool, or null if unknown. Called during preparation, outside the timed section. */
+    String detectToolVersion(BenchmarkContext context)
+
     /** Runs the workload. Called only with a configuration returned by {@link #validate}. */
     AdapterOutput execute(BenchmarkContext context, Map<String, Object> configuration)
 }

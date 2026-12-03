@@ -1,0 +1,4 @@
+// Pure functions over result maps: statistics and experiment reports.
+dependencies {
+    api project(':common')
+}

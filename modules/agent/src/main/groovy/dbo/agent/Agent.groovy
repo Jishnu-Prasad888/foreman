@@ -5,6 +5,7 @@ import dbo.benchmark.BenchmarkContext
 import dbo.benchmark.BenchmarkRegistry
 import dbo.benchmark.BenchmarkRunner
 import dbo.benchmark.BenchmarkValidationException
+import dbo.benchmark.PreparedRun
 import dbo.common.BenchmarkResult
 import dbo.common.Json
 import dbo.common.RunStatus
@@ -14,21 +15,28 @@ import dbo.metrics.CpuTimes
 import dbo.metrics.SystemInfoCollector
 import dbo.metrics.SystemProbe
 
+import java.time.Duration
 import java.time.Instant
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.LockSupport
 import java.util.logging.Level
 import java.util.logging.Logger
 
 /**
  * Benchmark agent. Pulls work from the controller: it registers, then sends a
- * heartbeat every interval, and each heartbeat response lists runs to start and
- * runs to cancel. The agent opens no listening port.
+ * heartbeat every interval, and each heartbeat response lists runs to start,
+ * coordinated start times, and runs to cancel. The agent opens no listening port.
  *
  * Runs execute one at a time so concurrent workloads never skew each other.
+ * A synchronized run is prepared first (validated, environment captured), then
+ * reported READY, then started at the controller's chosen instant, translated
+ * to the local clock through {@link ClockSync}.
+ *
  * Results are kept until the controller acknowledges them and are retried on
  * every heartbeat; the controller de-duplicates by run id.
  */
@@ -40,8 +48,11 @@ class Agent {
     final JsonHttpClient client
     final BenchmarkRegistry registry
     final SystemInfoCollector systemInfo
+    final ClockSync clockSync = new ClockSync()
     /** Builds the per-run context; tests swap in fakes. */
     Closure<BenchmarkContext> contextFactory = { new BenchmarkContext() }
+    /** Longest a prepared run waits for its start time before giving up. */
+    Duration maxStartWait = Duration.ofMinutes(15)
 
     volatile long heartbeatIntervalMs = 2000
     private volatile boolean registered
@@ -57,6 +68,8 @@ class Agent {
     private final Set<String> seenRuns = ConcurrentHashMap.newKeySet()
     /** Queued or running, by run id. */
     private final Map<String, BenchmarkContext> liveRuns = new ConcurrentHashMap<>()
+    /** Prepared synchronized runs waiting for a start time, completed by the heartbeat thread. */
+    private final Map<String, CompletableFuture<Instant>> startSignals = new ConcurrentHashMap<>()
     /** Finished but not yet acknowledged by the controller, by run id. */
     private final Map<String, BenchmarkResult> unsentResults = new ConcurrentHashMap<>()
 
@@ -73,8 +86,30 @@ class Agent {
 
     Agent start() {
         lastCpu = probe.cpuTimes()
+        // Queued ahead of any real run on the single worker thread.
+        worker.submit({ warmUp() } as Runnable)
         scheduleTick(0)
         this
+    }
+
+    /**
+     * Runs a no-op benchmark through prepare, a timed wait and execute, so the
+     * first real run's start is not delayed by class loading and call-site
+     * linking (measured at ~40-60 ms on a cold JVM, versus ~1 ms warm).
+     */
+    private void warmUp() {
+        try {
+            def ctx = new BenchmarkContext(runId: 'warmup', agentId: agentId, experimentId: 'warmup')
+            def runner = new BenchmarkRunner(systemInfo, 50L)
+            def prepared = runner.prepare(new WarmupBenchmark(), [:], ctx)
+            clockSync.toLocal(Instant.now())
+            sleepUntil(Instant.now().plusMillis(5), ctx)
+            def result = runner.execute(prepared)
+            synchronization(Instant.now(), result.startedAt)
+            result.toMap()
+        } catch (Exception e) {
+            log.log(Level.FINE, 'warm-up run failed (harmless)', e)
+        }
     }
 
     void stop() {
@@ -129,8 +164,19 @@ class Agent {
          environment  : env]
     }
 
+    /** POST that also feeds the clock-offset estimate from the response's server_time. */
+    private JsonHttpClient.Response timedPost(String path, Map body) {
+        Instant sent = Instant.now()
+        def r = client.post(path, body)
+        Instant received = Instant.now()
+        if (r.ok && r.body instanceof Map && r.body.server_time) {
+            clockSync.record(sent, received, Instant.parse(r.body.server_time as String))
+        }
+        r
+    }
+
     private void register() {
-        def r = client.post('/api/agent/register', registrationPayload())
+        def r = timedPost('/api/agent/register', registrationPayload())
         if (!r.ok) throw new IllegalStateException("registration rejected (${r.status}): ${r.error}")
         heartbeatIntervalMs = (r.body.heartbeat_interval_ms ?: heartbeatIntervalMs) as long
         registered = true
@@ -143,19 +189,23 @@ class Agent {
         lastCpu = now
         Map mem = probe.memoryMb()
         Double memUsed = mem.total_mb ? 100d * (mem.total_mb - (mem.available_mb ?: 0)) / mem.total_mb : null
+        def clock = clockSync.best()
 
-        def r = client.post('/api/agent/heartbeat', [
+        def r = timedPost('/api/agent/heartbeat', [
             agent_id          : agentId,
             session_id        : sessionId,
             timestamp         : Instant.now().toString(),
-            status            : activeRunId ? 'BUSY' : 'IDLE',
+            status            : activeRunId ? 'BUSY' : (startSignals ? 'READY' : 'IDLE'),
             active_run        : activeRunId,
             queued_runs       : liveRuns.size() - (activeRunId ? 1 : 0),
             cpu_usage         : cpu,
             memory_usage      : memUsed,
             load_1m           : probe.loadAverage().load_1m,
             cpu_temperature_c : probe.cpuTemperatureC(),
+            clock_offset_ms   : clock?.offsetMs,
+            clock_rtt_ms      : clock?.rttMs,
             known_runs        : (liveRuns.keySet() + unsentResults.keySet()) as List,
+            ready_runs        : startSignals.keySet() as List,
         ])
         if (r.status == 409) {
             log.warning('controller asked us to re-register')
@@ -165,6 +215,9 @@ class Agent {
         if (!r.ok) throw new IllegalStateException("heartbeat rejected (${r.status}): ${r.error}")
 
         ((r.body.assignments ?: []) as List<Map>).each { accept(it) }
+        ((r.body.start ?: []) as List<Map>).each { s ->
+            startSignals[s.run_id as String]?.complete(Instant.parse(s.start_at as String))
+        }
         ((r.body.cancel ?: []) as List<String>).each { id -> liveRuns[id]?.cancel() }
     }
 
@@ -176,34 +229,50 @@ class Agent {
         ctx.experimentId = a.experiment_id ?: 'adhoc'
         ctx.agentId = agentId
         liveRuns[runId] = ctx
-        log.info("accepted run ${runId}: ${a.benchmark} ${a.parameters}")
+        log.info("accepted run ${runId}: ${a.benchmark} ${a.parameters}${a.synchronized ? ' (synchronized)' : ''}")
         worker.submit({ execute(a, ctx) } as Runnable)
     }
 
     private void execute(Map a, BenchmarkContext ctx) {
-        BenchmarkResult result
-        activeRunId = ctx.runId
+        BenchmarkResult result = null
+        Map params = (a.parameters ?: [:]) as Map
         try {
             Benchmark benchmark
             try {
                 benchmark = registry.get(a.benchmark as String)
             } catch (IllegalArgumentException e) {
-                result = BenchmarkRunner.notRun(a.benchmark as String, null, a.parameters as Map, ctx, RunStatus.FAILED, e.message)
+                result = BenchmarkRunner.notRun(a.benchmark as String, null, params, ctx, RunStatus.FAILED, e.message)
                 return
             }
-            if (!ctx.cancelled) reportRunning(ctx.runId)
-            Long interval = a.sample_interval_ms as Long
+            def runner = new BenchmarkRunner(systemInfo, a.sample_interval_ms as Long)
+            PreparedRun prepared
             try {
-                result = new BenchmarkRunner(systemInfo, interval).run(benchmark, (a.parameters ?: [:]) as Map, ctx)
+                prepared = runner.prepare(benchmark, params, ctx)
             } catch (BenchmarkValidationException e) {
-                result = BenchmarkRunner.notRun(benchmark, a.parameters as Map, ctx, RunStatus.FAILED, e.message)
+                result = BenchmarkRunner.notRun(benchmark, params, ctx, RunStatus.FAILED, e.message)
+                return
             }
+
+            Instant scheduled = null
+            if (a.synchronized) {
+                scheduled = awaitStart(ctx)
+                if (scheduled == null && !ctx.cancelled) {
+                    result = BenchmarkRunner.notRun(benchmark, params, ctx, RunStatus.FAILED,
+                        "no start time received within ${maxStartWait.toMinutes()} min of being ready")
+                    return
+                }
+            }
+            activeRunId = ctx.runId
+            if (!ctx.cancelled) reportAsync(ctx.runId, 'RUNNING')
+            result = runner.execute(prepared)
+            if (scheduled) result.synchronization = synchronization(scheduled, result.startedAt)
         } catch (Exception e) {
             log.log(Level.WARNING, "run ${ctx.runId} crashed", e)
-            result = BenchmarkRunner.notRun(a.benchmark as String, null, a.parameters as Map, ctx, RunStatus.FAILED,
+            result = BenchmarkRunner.notRun(a.benchmark as String, null, params, ctx, RunStatus.FAILED,
                 "agent error: ${e.class.simpleName}: ${e.message}")
         } finally {
             activeRunId = null
+            startSignals.remove(ctx.runId)
             if (result) unsentResults[ctx.runId] = result
             liveRuns.remove(ctx.runId)
             log.info("run ${ctx.runId} finished: ${result?.status}")
@@ -211,12 +280,63 @@ class Agent {
         }
     }
 
-    private void reportRunning(String runId) {
-        try {
-            client.post('/api/agent/status', [agent_id: agentId, session_id: sessionId, run_id: runId,
-                                              state: 'RUNNING', started_at: Instant.now().toString()])
-        } catch (IOException e) {
-            log.fine("could not report RUNNING for ${runId}: ${e.message}")  // the result will follow anyway
+    /**
+     * Reports READY, waits for the controller's start time, then sleeps until
+     * that instant on the local clock. Returns the scheduled start (controller
+     * clock), or null if cancelled or no start time arrived in time.
+     */
+    private Instant awaitStart(BenchmarkContext ctx) {
+        def signal = new CompletableFuture<Instant>()
+        startSignals[ctx.runId] = signal
+        reportAsync(ctx.runId, 'READY')
+        long giveUp = System.nanoTime() + maxStartWait.toNanos()
+        Instant startAt = null
+        while (startAt == null) {
+            if (ctx.cancelled || System.nanoTime() - giveUp > 0) return null
+            try { startAt = signal.get(50, TimeUnit.MILLISECONDS) } catch (java.util.concurrent.TimeoutException ignored) { }
+        }
+        startSignals.remove(ctx.runId)
+        sleepUntil(clockSync.toLocal(startAt), ctx)
+        startAt
+    }
+
+    /** Coarse sleep, then a short spin, so the start lands within a few hundred microseconds. */
+    private static void sleepUntil(Instant localTarget, BenchmarkContext ctx) {
+        long remainingNanos = Math.round((ClockSync.epochMs(localTarget) - ClockSync.epochMs(Instant.now())) * 1e6d)
+        long deadline = System.nanoTime() + remainingNanos
+        while (!ctx.cancelled) {
+            long left = deadline - System.nanoTime()
+            if (left <= 0) return
+            if (left > 2_000_000L) {
+                LockSupport.parkNanos(Math.min(left - 1_000_000L, 50_000_000L))
+            } else {
+                Thread.onSpinWait()
+            }
+        }
+    }
+
+    private Map<String, Object> synchronization(Instant scheduled, Instant localStart) {
+        def clock = clockSync.best()
+        Instant actual = clockSync.toController(localStart)
+        [scheduled_start_at  : scheduled.toString(),
+         actual_start_at     : actual.toString(),
+         start_error_ms      : ClockSync.epochMs(actual) - ClockSync.epochMs(scheduled),
+         clock_offset_ms     : clock?.offsetMs,
+         clock_uncertainty_ms: clock ? clock.rttMs / 2d : null,
+         local_start_at      : localStart.toString()]
+    }
+
+    /** Status reports are best-effort and off the worker thread; heartbeats carry the same state. */
+    private void reportAsync(String runId, String state) {
+        if (scheduler.isShutdown()) return
+        Instant at = Instant.now()
+        scheduler.execute {
+            try {
+                client.post('/api/agent/status', [agent_id: agentId, session_id: sessionId, run_id: runId,
+                                                  state: state, started_at: state == 'RUNNING' ? at.toString() : null])
+            } catch (IOException e) {
+                log.fine("could not report ${state} for ${runId}: ${e.message}")
+            }
         }
     }
 
